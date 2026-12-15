@@ -580,10 +580,23 @@ export function createApiRouter(deps: ApiDependencies): Router {
         return;
       }
       const config = await strategyEngine.getOrCreateConfig();
-      const scrips = await zebuClient.searchScrip(config.exchange, config.underlyingSymbol);
-      const optionContract = scrips.find((s) => s.optionType === 'CE' || s.optionType === 'PE') ?? scrips[0];
+      const targetUnderlying = config.underlyingSymbol.trim().toUpperCase();
+      // Search with a realistic strike suffix or exact underlying name to avoid SENSEX50 collisions
+      const scrips = await zebuClient.searchScrip(config.exchange, `${targetUnderlying} CE`);
+      const exactUnderlyingOptions = scrips.filter((s) => {
+        const isOption = s.optionType === 'CE' || s.optionType === 'PE';
+        if (!isOption) return false;
+        if (s.symbolName) return s.symbolName === targetUnderlying;
+        return (
+          s.tradingSymbol.toUpperCase().startsWith(targetUnderlying) &&
+          !/^SENSEX50/i.test(s.tradingSymbol)
+        );
+      });
+      const optionContract = exactUnderlyingOptions[0];
       if (!optionContract) {
-        res.status(404).json({ error: `No ${config.exchange} contracts found for ${config.underlyingSymbol}.` });
+        res.status(404).json({
+          error: `No exact ${config.exchange} ${targetUnderlying} option contracts found.`,
+        });
         return;
       }
 

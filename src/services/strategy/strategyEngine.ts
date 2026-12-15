@@ -481,12 +481,19 @@ export class StrategyEngine {
           `${underlyingSymbol} ${strikeStr} ${optionType}`
         );
 
-        const exactMatches = searchResults.filter(
-          (r) =>
+        const targetUnderlying = underlyingSymbol.trim().toUpperCase();
+        const exactMatches = searchResults.filter((r) => {
+          const matchesUnderlying = r.symbolName
+            ? r.symbolName === targetUnderlying
+            : r.tradingSymbol.toUpperCase().startsWith(targetUnderlying) &&
+              !/^SENSEX50/i.test(r.tradingSymbol);
+          return (
+            matchesUnderlying &&
             r.optionType === optionType &&
             r.strikePrice !== undefined &&
             r.strikePrice.eq(slot.strikePrice)
-        );
+          );
+        });
 
         if (exactMatches.length === 0) {
           throw new Error(

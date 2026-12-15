@@ -249,6 +249,7 @@ export class ZebuMyntClient implements IBrokerClient {
       exchange: string;
       token: string;
       tradingSymbol: string;
+      symbolName?: string;
       lotSize: number;
       tickSize: ReturnType<typeof d>;
       optionType?: 'CE' | 'PE';
@@ -272,6 +273,7 @@ export class ZebuMyntClient implements IBrokerClient {
       exchange: String(v.exch ?? exchange),
       token: String(v.token ?? ''),
       tradingSymbol: String(v.tsym ?? ''),
+      symbolName: v.symname ? String(v.symname).toUpperCase() : undefined,
       lotSize: Math.max(1, Number(v.ls ?? 1)),
       tickSize: d(v.ti as string | undefined, '0.05'),
       optionType: v.optt === 'CE' || v.optt === 'PE' ? v.optt : undefined,
@@ -482,7 +484,13 @@ export class ZebuMyntClient implements IBrokerClient {
 
   async getOrderBook(): Promise<ZebuOrderBookEntry[]> {
     if (!this.session) throw new Error('Zebu MYNT session is not connected.');
-    const raw = await this.postNoren<unknown>('OrderBook', { uid: this.session.uid }, true);
+    let raw: unknown;
+    try {
+      raw = await this.postNoren<unknown>('OrderBook', { uid: this.session.uid }, true);
+    } catch (err) {
+      if (err instanceof Error && /no data/i.test(err.message)) return [];
+      throw err;
+    }
     if (!Array.isArray(raw)) return [];
     return raw.map((row: Record<string, unknown>) => ({
       norenordno: String(row.norenordno ?? ''),
@@ -506,11 +514,17 @@ export class ZebuMyntClient implements IBrokerClient {
 
   async getTradeBook(): Promise<ZebuTradeBookEntry[]> {
     if (!this.session) throw new Error('Zebu MYNT session is not connected.');
-    const raw = await this.postNoren<unknown>(
-      'TradeBook',
-      { uid: this.session.uid, actid: this.session.actid },
-      true
-    );
+    let raw: unknown;
+    try {
+      raw = await this.postNoren<unknown>(
+        'TradeBook',
+        { uid: this.session.uid, actid: this.session.actid },
+        true
+      );
+    } catch (err) {
+      if (err instanceof Error && /no data/i.test(err.message)) return [];
+      throw err;
+    }
     if (!Array.isArray(raw)) return [];
     return raw.map((row: Record<string, unknown>) => ({
       norenordno: String(row.norenordno ?? ''),
@@ -526,11 +540,17 @@ export class ZebuMyntClient implements IBrokerClient {
 
   async getPositionBook(): Promise<ZebuPositionBookEntry[]> {
     if (!this.session) throw new Error('Zebu MYNT session is not connected.');
-    const raw = await this.postNoren<unknown>(
-      'PositionBook',
-      { uid: this.session.uid, actid: this.session.actid },
-      true
-    );
+    let raw: unknown;
+    try {
+      raw = await this.postNoren<unknown>(
+        'PositionBook',
+        { uid: this.session.uid, actid: this.session.actid },
+        true
+      );
+    } catch (err) {
+      if (err instanceof Error && /no data/i.test(err.message)) return [];
+      throw err;
+    }
     if (!Array.isArray(raw)) return [];
     return raw.map((row: Record<string, unknown>) => ({
       exch: String(row.exch ?? ''),
