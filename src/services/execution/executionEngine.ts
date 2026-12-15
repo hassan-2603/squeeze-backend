@@ -145,9 +145,12 @@ export class ExecutionEngine {
 
     for (const leg of executableLegs) {
       const liveLtp = quoteMap.get(leg.token) ?? leg.ltp;
-      // Enforce budget-safe marketable limit cap: min(buffered live LTP, maxAcceptableUnitPrice)
+      // Enforce budget-safe marketable limit cap using latest live LTP:
+      // min(liveLtp * (leg.marketableLimitPrice / leg.ltp), maxAcceptableUnitPrice)
+      const impliedMultiplier = leg.ltp.gt(0) ? leg.marketableLimitPrice.div(leg.ltp) : d(1);
+      const refreshedBuffered = liveLtp.mul(impliedMultiplier);
       const capPrice = floorToTick(
-        Decimal.min(leg.marketableLimitPrice, leg.maxAcceptableUnitPrice),
+        Decimal.min(refreshedBuffered, leg.maxAcceptableUnitPrice),
         leg.tickSize
       );
       const finalLimitPrice = capPrice.gt(0) ? capPrice : leg.marketableLimitPrice;
@@ -740,8 +743,7 @@ export class ExecutionEngine {
           where: { id: row.id },
           data: {
             brokerOrderId: resp.norenordno,
-            status: OrderStatus.COMPLETE,
-            filledQty: slice.quantity,
+            status: OrderStatus.SUBMITTED,
           },
         });
       } else {
@@ -755,36 +757,82 @@ export class ExecutionEngine {
       }
     }
 
-    // Verify exit fill price via TradeBook + OrderBook in parallel
-    const [postOrderBook, postTradeBook] = await Promise.all([
+    // Verify actual exit fill status, fill price, and remaining broker netqty in parallel
+    const [postOrderBook, postTradeBook, postPositionBook] = await Promise.all([
       this.broker.getOrderBook().catch(() => []),
       this.broker.getTradeBook().catch(() => []),
+      this.broker.getPositionBook().catch(() => []),
     ]);
 
     let filledExitQty = 0;
     let exitValue = d(0);
     for (const ordId of exitOrderIds) {
+      const ob = postOrderBook.find((o) => o.norenordno === ordId);
       const trades = postTradeBook.filter((t) => t.norenordno === ordId);
+
+      let ordFilled = 0;
+      let ordVal = d(0);
       if (trades.length > 0) {
         for (const tr of trades) {
-          filledExitQty += tr.fillshares;
-          exitValue = exitValue.plus(tr.flprc.mul(tr.fillshares));
+          ordFilled += tr.fillshares;
+          ordVal = ordVal.plus(tr.flprc.mul(tr.fillshares));
         }
-      } else {
-        const ob = postOrderBook.find((o) => o.norenordno === ordId);
-        if (ob && ob.avgprc.gt(0)) {
-          filledExitQty += ob.fillshares || ob.qty;
-          exitValue = exitValue.plus(ob.avgprc.mul(ob.fillshares || ob.qty));
-        }
+      } else if (ob && ob.fillshares > 0) {
+        ordFilled = ob.fillshares;
+        ordVal = ob.avgprc.mul(ob.fillshares);
       }
+
+      filledExitQty += ordFilled;
+      exitValue = exitValue.plus(ordVal);
+
+      if (ob) {
+        await prisma.orderSlice.updateMany({
+          where: { brokerOrderId: ordId },
+          data: {
+            status: mapBrokerStatusToOrderStatus(ob.status),
+            filledQty: ob.fillshares,
+            avgFillPrice: ob.avgprc.gt(0) ? ob.avgprc.toFixed(4) : undefined,
+            rejectionReason: ob.rejreason,
+          },
+        });
+      }
+    }
+
+    const postBrokerPos = postPositionBook.find(
+      (p) => p.exch === position.exchange && p.tsym === position.tradingSymbol
+    );
+    const remainingBrokerNetQty = postBrokerPos ? postBrokerPos.netqty : 0;
+
+    // Never falsely close a position in PostgreSQL if exit was rejected or only partially filled
+    if (exitOrderIds.length === 0 || remainingBrokerNetQty > 0) {
+      const nextQty = remainingBrokerNetQty > 0 ? remainingBrokerNetQty : brokerNetQty;
+      await prisma.position.update({
+        where: { id: position.id },
+        data: {
+          status: 'OPEN',
+          quantity: nextQty,
+          filledLots: Math.floor(nextQty / Math.max(1, position.lotSize)),
+        },
+      });
+      await executionLogger.error(
+        params.purpose,
+        `Exit incomplete/rejected for ${position.tradingSymbol}: sent=${exitOrderIds.length}, remainingBrokerNetQty=${nextQty}. Position kept OPEN for continued risk management.`
+      );
+      this.onOrderUpdated?.();
+      this.onPositionUpdated?.();
+      throw new Error(
+        `Exit incomplete for ${position.tradingSymbol}: broker still holds netqty=${nextQty}.`
+      );
     }
 
     const avgExitPrice =
       filledExitQty > 0
         ? exitValue.div(filledExitQty).toDecimalPlaces(4)
-        : d(position.liveLtp).gt(0)
-          ? d(position.liveLtp)
-          : d(position.avgEntryPrice);
+        : postBrokerPos && postBrokerPos.daysellavgprc.gt(0)
+          ? postBrokerPos.daysellavgprc
+          : d(position.liveLtp).gt(0)
+            ? d(position.liveLtp)
+            : d(position.avgEntryPrice);
 
     await this.finalizeClosedPosition({
       position,

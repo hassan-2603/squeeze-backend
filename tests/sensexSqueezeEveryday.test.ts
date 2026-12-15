@@ -7,7 +7,7 @@ import {
   computeHistoricalPerformanceSummary,
   loadHistoricalSqueezeFixture,
 } from '../src/services/strategy/historicalReferenceService.js';
-import { StrategyEngine } from '../src/services/strategy/strategyEngine.js';
+import { parseDateToUtcMs, StrategyEngine } from '../src/services/strategy/strategyEngine.js';
 import { ZebuMarketWsClient } from '../src/services/broker/zebuWsClient.js';
 import { ExecutionEngine } from '../src/services/execution/executionEngine.js';
 
@@ -282,6 +282,39 @@ describe('SensexSqueezeEverydayStrategy — Exact Rule Verification', () => {
         { role: 'ATM', category: 'ATM', stepOffset: 0, strikePrice: d('81500') },
       ])
     ).rejects.toThrow(/no substitute permitted/i);
+  });
+
+  it('Audit regression: rejects non-contiguous 30-candle window with missing minute gap & sorts DD-MMM-YYYY expiries chronologically', () => {
+    // 1. Missing minute gap test: 30 candles total, but with a 1-minute gap (09:29..09:44 + 09:46..09:59 -> missing 09:45)
+    const gapStrat = new SensexSqueezeEverydayStrategy();
+    gapStrat.resetForNewSession('2026-12-15');
+    for (let m = 0; m < 31; m++) {
+      if (m === 16) continue; // skip 09:45 -> 30 candles spanning 31 minutes
+      const totalMin = 9 * 60 + 29 + m;
+      const c = makeCandle(
+        '2026-12-15',
+        Math.floor(totalMin / 60),
+        totalMin % 60,
+        80050,
+        80090,
+        80010,
+        80050
+      );
+      gapStrat.onCandleClose(c, getIstClock(new Date(c.bucketTime * 1000)));
+    }
+    const breakAfterGap = makeCandle('2026-12-15', 10, 0, 80080, 80140, 80070, 80130);
+    const gapRes = gapStrat.onCandleClose(
+      breakAfterGap,
+      getIstClock(new Date(breakAfterGap.bucketTime * 1000))
+    );
+    expect(gapRes.signal).toBeNull();
+
+    // 2. Zebu DD-MMM-YYYY expiry sorting: "18-DEC-2026" MUST sort before "07-JAN-2027"
+    const dec18 = parseDateToUtcMs('18-DEC-2026');
+    const jan07 = parseDateToUtcMs('07-JAN-2027');
+    expect(dec18).not.toBeNull();
+    expect(jan07).not.toBeNull();
+    expect(dec18!).toBeLessThan(jan07!);
   });
 });
 

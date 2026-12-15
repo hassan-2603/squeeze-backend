@@ -85,7 +85,6 @@ export class StrategyEngine {
           strategyStatus: this.strategy.getState().status,
         },
       });
-      this.strategy.resetForNewSession(tradingDate);
     }
     return session;
   }
@@ -218,6 +217,18 @@ export class StrategyEngine {
           unrealizedPnl: unrealized.toFixed(4),
         },
       });
+
+      // Backup Option Stop-Loss check (primary SL-LMT rests on Zebu MYNT; this protects if exchange SL failed/gapped)
+      // Safe Exit Sequence verifies live PositionBook netqty first -> ZERO double-sell if MYNT SL already filled!
+      const activeSl = d(pos.activeSlPrice);
+      if (activeSl.gt(0) && tick.ltp.lte(activeSl)) {
+        await this.executeAtomicPositionExit(pos.id, {
+          reason: 'SL',
+          label: `OPTION_SL_50PCT_TRIGGERED (LTP ₹${tick.ltp.toFixed(2)} ≤ SL ₹${activeSl.toFixed(2)})`,
+          immediate: true,
+        });
+        continue;
+      }
 
       // Check +100% Option Target (full quantity exit, no partial profit booking)
       if (this.strategy.checkOptionTargetExit) {
@@ -450,9 +461,19 @@ export class StrategyEngine {
           );
         }
 
-        // Select nearest weekly expiry dynamically
-        exactMatches.sort((a, b) => (a.expiryDate ?? '9999-99-99').localeCompare(b.expiryDate ?? '9999-99-99'));
-        const match = exactMatches[0];
+        // Select nearest non-expired weekly expiry dynamically (handles both DD-MMM-YYYY and YYYY-MM-DD)
+        const todayStartMs = parseDateToUtcMs(getIstDateString());
+        const withParsedExpiry = exactMatches
+          .map((m) => ({ match: m, expMs: parseDateToUtcMs(m.expiryDate) }))
+          .filter((item) => item.expMs === null || todayStartMs === null || item.expMs >= todayStartMs)
+          .sort((a, b) => (a.expMs ?? Number.MAX_SAFE_INTEGER) - (b.expMs ?? Number.MAX_SAFE_INTEGER));
+
+        if (withParsedExpiry.length === 0) {
+          throw new Error(
+            `No active non-expired contract found for ${exchange}:${underlyingSymbol} ${strikeStr}${optionType}.`
+          );
+        }
+        const match = withParsedExpiry[0].match;
 
         const [secInfo, quote] = await Promise.all([
           this.broker.getSecurityInfo(match.exchange, match.token),
@@ -579,6 +600,9 @@ export class StrategyEngine {
 
   private async onServerClockTick(): Promise<void> {
     const clock = getIstClock();
+    // Flush any completed 1-minute SENSEX candle promptly at :00 even if next tick is delayed
+    this.wsClient.flushCompletedCandleIfMinuteRolled(clock.epochMs);
+
     const currentBucket = Math.floor(clock.epochMs / 60_000) * 60;
     const state = this.strategy.getState();
 
@@ -635,4 +659,43 @@ export class StrategyEngine {
       immediate: true,
     });
   }
+}
+
+const MONTH_MAP: Record<string, number> = {
+  JAN: 0,
+  FEB: 1,
+  MAR: 2,
+  APR: 3,
+  MAY: 4,
+  JUN: 5,
+  JUL: 6,
+  AUG: 7,
+  SEP: 8,
+  OCT: 9,
+  NOV: 10,
+  DEC: 11,
+};
+
+/**
+ * Parses both Zebu MYNT expiry format ("18-DEC-2026") and ISO format ("2026-12-18")
+ * into a UTC midnight timestamp so nearest weekly expiry sorting is always chronologically exact.
+ */
+export function parseDateToUtcMs(dateStr?: string | null): number | null {
+  if (!dateStr) return null;
+  const trimmed = dateStr.trim().toUpperCase();
+
+  // YYYY-MM-DD
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (iso) {
+    return Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
+  }
+
+  // DD-MMM-YYYY (Zebu MYNT NorenWClientTP SearchScrip format)
+  const dmy = /^(\d{1,2})-([A-Z]{3})-(\d{4})$/.exec(trimmed);
+  if (dmy && dmy[2] in MONTH_MAP) {
+    return Date.UTC(Number(dmy[3]), MONTH_MAP[dmy[2]], Number(dmy[1]));
+  }
+
+  const parsed = Date.parse(trimmed);
+  return Number.isNaN(parsed) ? null : parsed;
 }

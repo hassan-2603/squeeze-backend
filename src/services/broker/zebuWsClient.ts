@@ -175,10 +175,27 @@ export class ZebuMarketWsClient extends EventEmitter {
     const key = `${tick.exchange}|${tick.token}`;
     this.latestTicks.set(key, tick);
     this.lastTickAtMs = tick.timestampMs;
-    this.emit('tick', tick);
 
+    // Close any completed minute candle BEFORE emitting the new minute's tick
+    // so next-minute open entries & ISL exits fire immediately on the first tick of the new minute.
     if (this.trackedIndexKey && key === this.trackedIndexKey) {
       this.updateIndexCandle(tick);
+    }
+
+    this.emit('tick', tick);
+  }
+
+  /**
+   * Called by the 1-second authoritative server clock so a completed 1-minute candle
+   * closes promptly at :00 even if the next index tick is delayed by a few seconds.
+   */
+  flushCompletedCandleIfMinuteRolled(nowMs: number = Date.now()): void {
+    if (!this.activeCandle) return;
+    const currentBucket = Math.floor(nowMs / 60_000) * 60;
+    if (currentBucket > this.activeCandle.bucketTime) {
+      const closed = { ...this.activeCandle };
+      this.activeCandle = null;
+      this.emit('candle_close', closed);
     }
   }
 

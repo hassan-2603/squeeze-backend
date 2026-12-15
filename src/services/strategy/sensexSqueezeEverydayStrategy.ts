@@ -354,7 +354,18 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
       return { signal: null, exit: null };
     }
 
-    // Verify contiguous 30-candle window (no missing minute gaps)
+    // Verify contiguous 30-candle window (no missing minute gaps from WS disconnects)
+    const expectedWindowStart = candle.bucketTime - SQUEEZE_WINDOW_CANDLES * 60;
+    const expectedWindowEnd = candle.bucketTime - 60;
+    if (
+      preceding30[0].bucketTime !== expectedWindowStart ||
+      preceding30[preceding30.length - 1].bucketTime !== expectedWindowEnd
+    ) {
+      this.status = 'SCANNING';
+      this.triggerSummary = `Missing minute candle(s) in preceding 30-minute window — skipping signal`;
+      return { signal: null, exit: null };
+    }
+
     let highestHigh = preceding30[0].high;
     let lowestLow = preceding30[0].low;
     for (let i = 1; i < preceding30.length; i++) {

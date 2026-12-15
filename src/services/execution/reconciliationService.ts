@@ -236,6 +236,7 @@ export class ReconciliationService {
           });
 
           this.wsClient.subscribe([{ exchange: position.exchange, token: position.token }]);
+          strategy.setLifecycleState?.('POSITION_OPEN');
           summary.positionsPromoted += 1;
 
           await executionLogger.risk(
@@ -299,6 +300,11 @@ export class ReconciliationService {
             'RECONCILE_CLOSE',
             `Verified broker-side close for ${pos.tradingSymbol} @ ₹${exitPrice.toFixed(2)} (PositionBook netqty=0).`
           );
+
+          const remainingOpen = await prisma.position.count({ where: { status: 'OPEN' } });
+          if (remainingOpen === 0) {
+            strategy.markDayCompleted?.('Day completed via EXCHANGE_SL_LMT_TRIGGERED');
+          }
         }
       }
 
