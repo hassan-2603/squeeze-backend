@@ -125,17 +125,17 @@ setInterval(() => {
   });
 }, 1000);
 
-app.use(
-  '/api',
-  createApiRouter({
-    zebuClient,
-    wsClient: zebuWsClient,
-    executionEngine,
-    reconciliationService,
-    strategyEngine,
-    broadcastState,
-  })
-);
+const apiRouter = createApiRouter({
+  zebuClient,
+  wsClient: zebuWsClient,
+  executionEngine,
+  reconciliationService,
+  strategyEngine,
+  broadcastState,
+});
+
+app.use('/api', apiRouter);
+app.use('/', apiRouter);
 
 server.listen(env.PORT, () => {
   console.log(`[Zebu MYNT Engine] Backend running on http://localhost:${env.PORT}`);
