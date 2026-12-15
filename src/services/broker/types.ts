@@ -161,7 +161,7 @@ export interface IBrokerClient {
   getLimits(): Promise<ZebuLimitsSnapshot>;
   getSecurityInfo(exchange: string, token: string): Promise<ZebuSecurityInfo>;
   getQuotes(exchange: string, token: string): Promise<ZebuQuote>;
-  searchScrip(exchange: string, searchText: string): Promise<Array<{ exchange: string; token: string; tradingSymbol: string; symbolName?: string; lotSize: number; tickSize: Decimal; optionType?: 'CE' | 'PE'; strikePrice?: Decimal; expiryDate?: string }>>;
+  searchScrip(exchange: string, searchText: string): Promise<Array<{ exchange: string; token: string; tradingSymbol: string; symbolName?: string; displayName?: string; lotSize: number; tickSize: Decimal; optionType?: 'CE' | 'PE'; strikePrice?: Decimal; expiryDate?: string }>>;
   placeOrder(req: ZebuPlaceOrderRequest): Promise<ZebuOrderResponse>;
   modifyOrder(req: ZebuModifyOrderRequest): Promise<ZebuOrderResponse>;
   cancelOrder(orderNumber: string): Promise<ZebuOrderResponse>;

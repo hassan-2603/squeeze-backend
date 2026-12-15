@@ -598,7 +598,9 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const exactUnderlyingOptions = scrips.filter((s) => {
         const isOption = s.optionType === 'CE' || s.optionType === 'PE';
         if (!isOption) return false;
-        if (s.symbolName) return s.symbolName === targetUnderlying;
+        if (s.displayName) {
+          return s.displayName.trim().toUpperCase().startsWith(`${targetUnderlying} `);
+        }
         return (
           s.tradingSymbol.toUpperCase().startsWith(targetUnderlying) &&
           !/^SENSEX50/i.test(s.tradingSymbol)

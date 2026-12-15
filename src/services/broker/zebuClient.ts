@@ -250,6 +250,7 @@ export class ZebuMyntClient implements IBrokerClient {
       token: string;
       tradingSymbol: string;
       symbolName?: string;
+      displayName?: string;
       lotSize: number;
       tickSize: ReturnType<typeof d>;
       optionType?: 'CE' | 'PE';
@@ -269,17 +270,31 @@ export class ZebuMyntClient implements IBrokerClient {
     );
 
     const values = Array.isArray(raw.values) ? (raw.values as Array<Record<string, unknown>>) : [];
-    return values.map((v) => ({
-      exchange: String(v.exch ?? exchange),
-      token: String(v.token ?? ''),
-      tradingSymbol: String(v.tsym ?? ''),
-      symbolName: v.symname ? String(v.symname).toUpperCase() : undefined,
-      lotSize: Math.max(1, Number(v.ls ?? 1)),
-      tickSize: d(v.ti as string | undefined, '0.05'),
-      optionType: v.optt === 'CE' || v.optt === 'PE' ? v.optt : undefined,
-      strikePrice: v.strprc ? d(v.strprc as string) : undefined,
-      expiryDate: v.exd ? String(v.exd) : undefined,
-    }));
+    return values.map((v) => {
+      const tsym = String(v.tsym ?? '');
+      const dname = v.dname ? String(v.dname) : undefined;
+      const optt: 'CE' | 'PE' | undefined = v.optt === 'CE' || v.optt === 'PE' ? v.optt : undefined;
+
+      // Noren SearchScrip often omits `strprc` on BFO — parse from `dname` ("SENSEX 17 DEC 84500 CE") as fallback
+      let strikePrice: ReturnType<typeof d> | undefined = v.strprc ? d(v.strprc as string) : undefined;
+      if (!strikePrice && dname) {
+        const m = /\b(\d+(?:\.\d+)?)\s+(CE|PE)\s*$/i.exec(dname.trim());
+        if (m) strikePrice = d(m[1]);
+      }
+
+      return {
+        exchange: String(v.exch ?? exchange),
+        token: String(v.token ?? ''),
+        tradingSymbol: tsym,
+        symbolName: v.symname ? String(v.symname).toUpperCase() : undefined,
+        displayName: dname,
+        lotSize: Math.max(1, Number(v.ls ?? 1)),
+        tickSize: d(v.ti as string | undefined, '0.05'),
+        optionType: optt,
+        strikePrice,
+        expiryDate: v.exd ? String(v.exd) : undefined,
+      };
+    });
   }
 
   async getSecurityInfo(exchange: string, token: string): Promise<ZebuSecurityInfo> {

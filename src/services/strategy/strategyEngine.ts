@@ -483,8 +483,8 @@ export class StrategyEngine {
 
         const targetUnderlying = underlyingSymbol.trim().toUpperCase();
         const exactMatches = searchResults.filter((r) => {
-          const matchesUnderlying = r.symbolName
-            ? r.symbolName === targetUnderlying
+          const matchesUnderlying = r.displayName
+            ? r.displayName.trim().toUpperCase().startsWith(`${targetUnderlying} `)
             : r.tradingSymbol.toUpperCase().startsWith(targetUnderlying) &&
               !/^SENSEX50/i.test(r.tradingSymbol);
           return (
