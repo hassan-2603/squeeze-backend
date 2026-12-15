@@ -2,7 +2,9 @@ import http from 'node:http';
 import express from 'express';
 import cors from 'cors';
 import { env } from './config/env.js';
-import { getIstClock } from './utils/clock.js';
+import { getIstClock, getIstDateString } from './utils/clock.js';
+import { prisma } from './db/prisma.js';
+import { SensexSqueezeEverydayStrategy } from './services/strategy/sensexSqueezeEverydayStrategy.js';
 import { zebuClient } from './services/broker/zebuClient.js';
 import { zebuWsClient } from './services/broker/zebuWsClient.js';
 import { BrokerSessionService } from './services/broker/brokerSessionService.js';
@@ -63,9 +65,90 @@ const broadcastState = () => {
 
 strategyEngine.setOnStateChanged(broadcastState);
 reconciliationService.setOnReconciled(() => {
+  void strategyEngine.refreshOpenPositionsCache();
   realtimeWsHub.broadcast({ type: 'ORDERS_UPDATE', payload: { ts: Date.now() } });
   realtimeWsHub.broadcast({ type: 'POSITIONS_UPDATE', payload: { ts: Date.now() } });
 });
+
+// Self-healing 1-minute SENSEX candle backfill from Zebu TPSeries on NorenWSTP connect/reconnect
+async function backfillTodayIndexCandles(): Promise<void> {
+  if (!zebuClient.isAuthenticated()) return;
+  try {
+    const config = await strategyEngine.getOrCreateConfig();
+    const today = getIstDateString();
+    // 09:15 IST = 03:45 UTC on tradingDate
+    const [y, m, day] = today.split('-').map(Number);
+    const startSec = Math.floor(Date.UTC(y, m - 1, day, 3, 45, 0) / 1000);
+    const endSec = Math.floor(Date.now() / 1000);
+    if (endSec <= startSec) return;
+
+    const bars = await zebuClient.getTimePriceSeries({
+      exchange: config.underlyingExchange,
+      token: config.underlyingToken,
+      startEpochSec: startSec,
+      endEpochSec: endSec,
+      intervalMinutes: 1,
+    });
+    if (bars.length === 0) return;
+
+    const completedCutoff = Math.floor(Date.now() / 60_000) * 60;
+    const completedBars = bars.filter((b) => b.bucketTime < completedCutoff);
+
+    for (const b of completedBars) {
+      await prisma.candle
+        .upsert({
+          where: {
+            exchange_token_bucketTime: {
+              exchange: config.underlyingExchange,
+              token: config.underlyingToken,
+              bucketTime: b.bucketTime,
+            },
+          },
+          update: {
+            open: b.open.toFixed(4),
+            high: b.high.toFixed(4),
+            low: b.low.toFixed(4),
+            close: b.close.toFixed(4),
+            volume: BigInt(Math.max(0, Math.floor(b.volume))),
+          },
+          create: {
+            exchange: config.underlyingExchange,
+            token: config.underlyingToken,
+            symbol: config.underlyingSymbol,
+            tradingDate: today,
+            bucketTime: b.bucketTime,
+            open: b.open.toFixed(4),
+            high: b.high.toFixed(4),
+            low: b.low.toFixed(4),
+            close: b.close.toFixed(4),
+            volume: BigInt(Math.max(0, Math.floor(b.volume))),
+          },
+        })
+        .catch(() => null);
+    }
+
+    const activeStrat = strategyEngine.getStrategy();
+    if (activeStrat instanceof SensexSqueezeEverydayStrategy && completedBars.length > 0) {
+      activeStrat.hydrateHistoricalCandles(
+        today,
+        completedBars.map((b) => ({
+          exchange: config.underlyingExchange,
+          token: config.underlyingToken,
+          symbol: config.underlyingSymbol,
+          tradingDate: today,
+          bucketTime: b.bucketTime,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+          volume: b.volume,
+        }))
+      );
+    }
+  } catch {
+    // Non-fatal if outside market hours or TPSeries unavailable
+  }
+}
 
 // Wire Zebu Market WS events to StrategyEngine & Frontend WS Hub (< 200ms latency)
 zebuWsClient.on('tick', (tick: MarketTick) => {
@@ -110,7 +193,18 @@ zebuWsClient.on('candle_close', (candle: CandleBar) => {
   void strategyEngine.onCandleClose(candle);
 });
 
-zebuWsClient.on('status', () => broadcastState());
+zebuWsClient.on('status', (st: { connected: boolean; authenticated: boolean }) => {
+  broadcastState();
+  if (st.authenticated) {
+    // Self-heal any missed 1-min candles immediately after NorenWSTP connects/reconnects
+    void backfillTodayIndexCandles();
+  }
+});
+
+// Instant order-fill & SL-trigger reaction from NorenWSTP order stream ("t": "om")
+zebuWsClient.on('order_update', () => {
+  void reconciliationService.reconcileNow();
+});
 
 // Stream live execution logs to frontend
 executionLogger.subscribe((entry) => {

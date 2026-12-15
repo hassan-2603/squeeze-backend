@@ -338,6 +338,54 @@ export class ZebuMyntClient implements IBrokerClient {
     };
   }
 
+  /**
+   * Fetches completed 1-minute historical bars from Zebu MYNT TPSeries
+   * for self-healing candle backfill on startup or after a brief WS reconnect.
+   */
+  async getTimePriceSeries(params: {
+    exchange: string;
+    token: string;
+    startEpochSec: number;
+    endEpochSec: number;
+    intervalMinutes?: number;
+  }): Promise<
+    Array<{
+      bucketTime: number;
+      open: ReturnType<typeof d>;
+      high: ReturnType<typeof d>;
+      low: ReturnType<typeof d>;
+      close: ReturnType<typeof d>;
+      volume: number;
+    }>
+  > {
+    if (!this.session) throw new Error('Zebu MYNT session is not connected.');
+    const raw = await this.postNoren<unknown>(
+      'TPSeries',
+      {
+        uid: this.session.uid,
+        exch: params.exchange,
+        token: params.token,
+        st: String(params.startEpochSec),
+        et: String(params.endEpochSec),
+        intrv: String(params.intervalMinutes ?? 1),
+      },
+      true
+    );
+
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((row: Record<string, unknown>) => ({
+        bucketTime: Number(row.ssboe ?? 0),
+        open: d(row.into as string | undefined, 0),
+        high: d(row.inth as string | undefined, 0),
+        low: d(row.intl as string | undefined, 0),
+        close: d(row.intc as string | undefined, 0),
+        volume: Number(row.intv ?? 0),
+      }))
+      .filter((c) => c.bucketTime > 0 && c.close.gt(0))
+      .sort((a, b) => a.bucketTime - b.bucketTime);
+  }
+
   async singleOrdHist(orderNumber: string): Promise<Array<Record<string, unknown>>> {
     if (!this.session) throw new Error('Zebu MYNT session is not connected.');
     const raw = await this.postNoren<unknown>(

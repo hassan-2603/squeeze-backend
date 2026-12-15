@@ -239,6 +239,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
         update: { entriesEnabled: true, sessionLocked: true },
         create: { id: 1, entriesEnabled: true, sessionLocked: true },
       });
+      strategyEngine.invalidateConfigCache();
       await executionLogger.strategy(
         'CONTROLS',
         'Entries ENABLED. Session Trade Allocation Mode is now LOCKED.'
@@ -257,6 +258,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
         update: { entriesEnabled: false, sessionLocked: false },
         create: { id: 1, entriesEnabled: false, sessionLocked: false },
       });
+      strategyEngine.invalidateConfigCache();
       await executionLogger.strategy(
         'CONTROLS',
         'New Entries DISABLED. Session config unlocked without closing open positions.'
@@ -300,6 +302,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
         purpose: 'MANUAL_EXIT',
         reason: 'OPERATOR_MANUAL_CLOSE',
       });
+      await strategyEngine.refreshOpenPositionsCache();
       broadcastState();
       res.json({
         ok: true,
@@ -557,6 +560,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
         updated.underlyingToken,
         updated.underlyingSymbol
       );
+      strategyEngine.invalidateConfigCache();
 
       await executionLogger.info(
         'SETTINGS',

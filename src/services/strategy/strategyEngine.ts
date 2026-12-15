@@ -1,3 +1,4 @@
+import { Position, TradingConfig } from '@prisma/client';
 import { prisma } from '../../db/prisma.js';
 import { getIstClock, getIstDateString } from '../../utils/clock.js';
 import { d } from '../../utils/decimal.js';
@@ -23,6 +24,12 @@ export class StrategyEngine {
   private isExitingPositions = false;
   private onStateChanged?: () => void;
 
+  // Sub-millisecond in-memory hot-path caches (zero DB roundtrips per tick!)
+  private cachedConfig: TradingConfig | null = null;
+  private configCachedAtMs = 0;
+  private openPositionsByKey = new Map<string, Position[]>();
+  private lastPositionDbFlushMs = new Map<string, number>();
+
   constructor(
     private readonly broker: IBrokerClient,
     private readonly wsClient: ZebuMarketWsClient,
@@ -30,6 +37,23 @@ export class StrategyEngine {
     strategy?: IStrategy
   ) {
     this.strategy = strategy ?? new SensexSqueezeEverydayStrategy();
+  }
+
+  invalidateConfigCache(): void {
+    this.cachedConfig = null;
+    this.configCachedAtMs = 0;
+  }
+
+  async refreshOpenPositionsCache(): Promise<void> {
+    const open = await prisma.position.findMany({ where: { status: 'OPEN' } });
+    const nextMap = new Map<string, Position[]>();
+    for (const pos of open) {
+      const key = `${pos.exchange}|${pos.token}`;
+      const list = nextMap.get(key) ?? [];
+      list.push(pos);
+      nextMap.set(key, list);
+    }
+    this.openPositionsByKey = nextMap;
   }
 
   setStrategy(strategy: IStrategy): void {
@@ -89,13 +113,18 @@ export class StrategyEngine {
     return session;
   }
 
-  async getOrCreateConfig() {
+  async getOrCreateConfig(forceFresh = false) {
+    if (!forceFresh && this.cachedConfig && Date.now() - this.configCachedAtMs < 15_000) {
+      return this.cachedConfig;
+    }
     let config = await prisma.tradingConfig.findUnique({ where: { id: 1 } });
     if (!config) {
       config = await prisma.tradingConfig.create({
         data: { id: 1 },
       });
     }
+    this.cachedConfig = config;
+    this.configCachedAtMs = Date.now();
     return config;
   }
 
@@ -185,7 +214,7 @@ export class StrategyEngine {
     const clock = getIstClock();
     const config = await this.getOrCreateConfig();
 
-    // Index tick: check if next-minute open entry OR next-minute ISL exit is due now
+    // Index tick: sub-millisecond in-memory check for next-minute open entry OR next-minute ISL exit
     if (tick.exchange === config.underlyingExchange && tick.token === config.underlyingToken) {
       const tickAction = this.strategy.onIndexTick(tick, clock);
       if (tickAction.signalToExecuteNow) {
@@ -197,29 +226,17 @@ export class StrategyEngine {
       return;
     }
 
-    // Option tick: update live LTP, Unrealized P&L, and monitor +100% Target (and optional ratchet)
-    const openPositions = await prisma.position.findMany({
-      where: {
-        exchange: tick.exchange,
-        token: tick.token,
-        status: 'OPEN',
-      },
-    });
+    // Option tick: ZERO DB queries on hot path! Check SL & +100% Target in-memory (< 0.1ms)
+    const key = `${tick.exchange}|${tick.token}`;
+    const openPositions = this.openPositionsByKey.get(key);
+    if (!openPositions || openPositions.length === 0) return;
 
+    const nowMs = Date.now();
     for (const pos of openPositions) {
       const avgEntry = d(pos.avgEntryPrice);
       const unrealized = tick.ltp.minus(avgEntry).mul(pos.quantity).toDecimalPlaces(4);
 
-      await prisma.position.update({
-        where: { id: pos.id },
-        data: {
-          liveLtp: tick.ltp.toFixed(4),
-          unrealizedPnl: unrealized.toFixed(4),
-        },
-      });
-
-      // Backup Option Stop-Loss check (primary SL-LMT rests on Zebu MYNT; this protects if exchange SL failed/gapped)
-      // Safe Exit Sequence verifies live PositionBook netqty first -> ZERO double-sell if MYNT SL already filled!
+      // 1. Backup Option Stop-Loss check (immediate exit before any DB write)
       const activeSl = d(pos.activeSlPrice);
       if (activeSl.gt(0) && tick.ltp.lte(activeSl)) {
         await this.executeAtomicPositionExit(pos.id, {
@@ -230,7 +247,7 @@ export class StrategyEngine {
         continue;
       }
 
-      // Check +100% Option Target (full quantity exit, no partial profit booking)
+      // 2. Option Target (+100% profit) check (immediate exit before any DB write)
       if (this.strategy.checkOptionTargetExit) {
         const tgtExit = this.strategy.checkOptionTargetExit({
           avgEntryPrice: avgEntry,
@@ -243,7 +260,22 @@ export class StrategyEngine {
         }
       }
 
-      // Break-even / trailing ratchet (returns null for Sensex Squeeze everyday — strictly disabled)
+      // 3. Throttled async PostgreSQL LTP/P&L persistence (every 2s) — never blocks tick processing
+      const lastFlush = this.lastPositionDbFlushMs.get(pos.id) ?? 0;
+      if (nowMs - lastFlush >= 2_000) {
+        this.lastPositionDbFlushMs.set(pos.id, nowMs);
+        void prisma.position
+          .update({
+            where: { id: pos.id },
+            data: {
+              liveLtp: tick.ltp.toFixed(4),
+              unrealizedPnl: unrealized.toFixed(4),
+            },
+          })
+          .catch(() => null);
+      }
+
+      // 4. Break-even / trailing ratchet (returns null for Sensex Squeeze everyday)
       const ratchet = this.strategy.computeRatchetSl({
         avgEntryPrice: avgEntry,
         liveLtp: tick.ltp,
@@ -415,6 +447,7 @@ export class StrategyEngine {
         );
       }
 
+      await this.refreshOpenPositionsCache();
       this.onStateChanged?.();
     } catch (err) {
       await executionLogger.error(
@@ -526,6 +559,7 @@ export class StrategyEngine {
       }
 
       this.strategy.markDayCompleted?.(`Day completed via ${instruction.reason}`);
+      await this.refreshOpenPositionsCache();
       this.onStateChanged?.();
     } catch (err) {
       await executionLogger.error(
@@ -557,6 +591,7 @@ export class StrategyEngine {
       if (remainingOpen === 0) {
         this.strategy.markDayCompleted?.(`Day completed via ${instruction.reason}`);
       }
+      await this.refreshOpenPositionsCache();
       this.onStateChanged?.();
     } catch (err) {
       await executionLogger.error(
@@ -590,6 +625,8 @@ export class StrategyEngine {
     }
 
     this.strategy.setLifecycleState?.('STOPPED');
+    this.invalidateConfigCache();
+    await this.refreshOpenPositionsCache();
     await executionLogger.risk(
       'EMERGENCY_STOP',
       `EMERGENCY STOP executed: entries disabled and ${closedCount} open position(s) safely closed.`

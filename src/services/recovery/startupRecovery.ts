@@ -107,6 +107,7 @@ export async function runStartupRecovery(deps: {
   }
 
   // Always start authoritative IST server clock & reconciliation loop
+  await strategyEngine.refreshOpenPositionsCache();
   strategyEngine.startServerLoop();
   reconciliationService.startLoop();
 
