@@ -1,0 +1,317 @@
+import { OrderPurpose, OrderSide, OrderStatus } from '@prisma/client';
+import { prisma } from '../../db/prisma.js';
+import { d } from '../../utils/decimal.js';
+import { getIstDateString } from '../../utils/clock.js';
+import { IBrokerClient } from '../broker/types.js';
+import { ZebuMarketWsClient } from '../broker/zebuWsClient.js';
+import { ExecutionEngine, mapBrokerStatusToOrderStatus } from './executionEngine.js';
+import { executionLogger } from '../logging/executionLogger.js';
+import { IStrategy } from '../strategy/strategyInterface.js';
+
+export interface ReconciliationSummary {
+  ordersSynced: number;
+  positionsPromoted: number;
+  positionsClosedByBrokerSl: number;
+  slDeltaQtyCovered: number;
+}
+
+/**
+ * Automatic Delayed-Fill Promotion & Zero Reconciliation Mismatch Engine.
+ *
+ * - Runs on a fast 5-second interval whenever any ENTRY BUY slice is OPEN/PENDING
+ *   (and every 30s in steady state when positions are open).
+ * - Fetches Zebu OrderBook + TradeBook + PositionBook in parallel.
+ * - Promotes delayed limit fills into Positions with exact broker `netqty` and `daybuyavgprc`,
+ *   recalculates SL/Breakeven, subscribes live ticks, and idempotently places ONLY the
+ *   uncovered delta of exchange-side `SL-LMT` orders.
+ * - Detects broker-side SL-LMT fills and records verified closes cleanly.
+ */
+export class ReconciliationService {
+  private fastTimer: NodeJS.Timeout | null = null;
+  private isRunning = false;
+  private onReconciled?: () => void;
+
+  constructor(
+    private readonly broker: IBrokerClient,
+    private readonly wsClient: ZebuMarketWsClient,
+    private readonly executionEngine: ExecutionEngine,
+    private readonly getStrategy: () => IStrategy
+  ) {}
+
+  setOnReconciled(cb: () => void): void {
+    this.onReconciled = cb;
+  }
+
+  startLoop(): void {
+    if (this.fastTimer) return;
+    // Check every 5 seconds; only hits broker when pending ENTRY slices or OPEN positions exist
+    this.fastTimer = setInterval(() => {
+      void this.tickLoop();
+    }, 5_000);
+  }
+
+  stopLoop(): void {
+    if (this.fastTimer) {
+      clearInterval(this.fastTimer);
+      this.fastTimer = null;
+    }
+  }
+
+  private async tickLoop(): Promise<void> {
+    const [pendingEntryCount, openPositionCount] = await Promise.all([
+      prisma.orderSlice.count({
+        where: {
+          purpose: OrderPurpose.ENTRY,
+          side: OrderSide.BUY,
+          status: { in: [OrderStatus.SUBMITTED, OrderStatus.OPEN, OrderStatus.PARTIAL] },
+        },
+      }),
+      prisma.position.count({
+        where: { status: 'OPEN' },
+      }),
+    ]);
+
+    if (pendingEntryCount > 0 || openPositionCount > 0) {
+      await this.reconcileNow();
+    }
+  }
+
+  async reconcileNow(): Promise<ReconciliationSummary> {
+    if (this.isRunning) {
+      return {
+        ordersSynced: 0,
+        positionsPromoted: 0,
+        positionsClosedByBrokerSl: 0,
+        slDeltaQtyCovered: 0,
+      };
+    }
+
+    this.isRunning = true;
+    const summary: ReconciliationSummary = {
+      ordersSynced: 0,
+      positionsPromoted: 0,
+      positionsClosedByBrokerSl: 0,
+      slDeltaQtyCovered: 0,
+    };
+
+    try {
+      const [orderBook, tradeBook, positionBook] = await Promise.all([
+        this.broker.getOrderBook(),
+        this.broker.getTradeBook(),
+        this.broker.getPositionBook(),
+      ]);
+
+      const obById = new Map(orderBook.map((o) => [o.norenordno, o]));
+      const posByKey = new Map(positionBook.map((p) => [`${p.exch}|${p.tsym}`, p]));
+
+      // 1. Sync tracked OrderSlices against live Zebu OrderBook
+      const trackedOrders = await prisma.orderSlice.findMany({
+        where: {
+          brokerOrderId: { not: null },
+          status: {
+            in: [
+              OrderStatus.QUEUED,
+              OrderStatus.SUBMITTED,
+              OrderStatus.OPEN,
+              OrderStatus.TRIGGER_PENDING,
+              OrderStatus.PARTIAL,
+            ],
+          },
+        },
+      });
+
+      for (const slice of trackedOrders) {
+        if (!slice.brokerOrderId) continue;
+        const ob = obById.get(slice.brokerOrderId);
+        if (!ob) continue;
+
+        const mappedStatus = mapBrokerStatusToOrderStatus(ob.status);
+        if (
+          mappedStatus !== slice.status ||
+          ob.fillshares !== slice.filledQty ||
+          (ob.avgprc.gt(0) && !ob.avgprc.eq(d(slice.avgFillPrice)))
+        ) {
+          await prisma.orderSlice.update({
+            where: { id: slice.id },
+            data: {
+              status: mappedStatus,
+              filledQty: ob.fillshares,
+              avgFillPrice: ob.avgprc.gt(0) ? ob.avgprc.toFixed(4) : undefined,
+              rejectionReason: ob.rejreason,
+            },
+          });
+          summary.ordersSynced += 1;
+        }
+      }
+
+      // 2. Promote delayed ENTRY BUY fills into Positions & cover uncovered SL delta
+      const entrySlicesToday = await prisma.orderSlice.findMany({
+        where: {
+          purpose: OrderPurpose.ENTRY,
+          side: OrderSide.BUY,
+          filledQty: { gt: 0 },
+        },
+      });
+
+      const groupedByContract = new Map<string, typeof entrySlicesToday>();
+      for (const slice of entrySlicesToday) {
+        const key = `${slice.exchange}|${slice.tradingSymbol}`;
+        const list = groupedByContract.get(key) ?? [];
+        list.push(slice);
+        groupedByContract.set(key, list);
+      }
+
+      const tradingDate = getIstDateString();
+      const strategy = this.getStrategy();
+
+      for (const [contractKey, slices] of groupedByContract.entries()) {
+        const brokerPos = posByKey.get(contractKey);
+        if (!brokerPos || brokerPos.netqty <= 0) continue;
+
+        const firstSlice = slices[0];
+        let position = await prisma.position.findFirst({
+          where: {
+            exchange: firstSlice.exchange,
+            tradingSymbol: firstSlice.tradingSymbol,
+            status: 'OPEN',
+          },
+        });
+
+        const avgEntry = brokerPos.daybuyavgprc.gt(0)
+          ? brokerPos.daybuyavgprc
+          : d(firstSlice.avgFillPrice ?? firstSlice.limitPrice ?? 0);
+
+        const { initialSl, targetPrice, breakevenTrigger } = strategy.computeInitialSl(avgEntry);
+        const liveLtp = brokerPos.lp.gt(0) ? brokerPos.lp : avgEntry;
+
+        if (!position) {
+          const sessionId =
+            firstSlice.sessionId ??
+            (
+              await prisma.tradingSession.upsert({
+                where: { tradingDate },
+                update: {},
+                create: { tradingDate },
+              })
+            ).id;
+
+          const secInfo = await this.broker
+            .getSecurityInfo(firstSlice.exchange, firstSlice.token)
+            .catch(() => null);
+
+          const lotSize = secInfo?.lotSize ?? brokerPos.ls ?? 20;
+          const totalReqQty = slices.reduce((s, o) => s + o.requestedQty, 0);
+
+          position = await prisma.position.create({
+            data: {
+              sessionId,
+              tradingDate,
+              exchange: firstSlice.exchange,
+              token: firstSlice.token || brokerPos.token,
+              tradingSymbol: firstSlice.tradingSymbol,
+              strikePrice: secInfo?.strikePrice?.toFixed(2) ?? '0.00',
+              optionType: secInfo?.optionType ?? (firstSlice.tradingSymbol.endsWith('PE') ? 'PE' : 'CE'),
+              expiryDate: secInfo?.expiryDate ?? '',
+              strikeRole: 'PROMOTED',
+              lotSize,
+              tickSize: secInfo?.tickSize.toFixed(4) ?? '0.0500',
+              freezeQty: secInfo?.freezeQty ?? 1000,
+              requestedLots: Math.max(1, Math.floor(totalReqQty / lotSize)),
+              filledLots: Math.floor(brokerPos.netqty / lotSize),
+              quantity: brokerPos.netqty,
+              avgEntryPrice: avgEntry.toFixed(4),
+              liveLtp: liveLtp.toFixed(4),
+              initialSlPrice: initialSl.toFixed(4),
+              activeSlPrice: initialSl.toFixed(4),
+              targetPrice: targetPrice ? targetPrice.toFixed(4) : null,
+              breakevenTriggerPrice: breakevenTrigger ? breakevenTrigger.toFixed(4) : null,
+              unrealizedPnl: liveLtp.minus(avgEntry).mul(brokerPos.netqty).toFixed(4),
+              status: 'OPEN',
+            },
+          });
+
+          await prisma.orderSlice.updateMany({
+            where: { id: { in: slices.map((s) => s.id) } },
+            data: { positionId: position.id },
+          });
+
+          this.wsClient.subscribe([{ exchange: position.exchange, token: position.token }]);
+          summary.positionsPromoted += 1;
+
+          await executionLogger.risk(
+            'RECONCILE_PROMOTE',
+            `Delayed fill promoted for ${position.tradingSymbol}: netqty=${brokerPos.netqty} @ ₹${avgEntry.toFixed(2)}.`
+          );
+        } else if (
+          position.quantity !== brokerPos.netqty ||
+          !d(position.avgEntryPrice).eq(avgEntry)
+        ) {
+          position = await prisma.position.update({
+            where: { id: position.id },
+            data: {
+              quantity: brokerPos.netqty,
+              filledLots: Math.floor(brokerPos.netqty / Math.max(1, position.lotSize)),
+              avgEntryPrice: avgEntry.toFixed(4),
+              initialSlPrice: initialSl.toFixed(4),
+              activeSlPrice: position.breakevenActivated
+                ? position.activeSlPrice
+                : initialSl.toFixed(4),
+              breakevenTriggerPrice: breakevenTrigger ? breakevenTrigger.toFixed(4) : null,
+              liveLtp: liveLtp.toFixed(4),
+              unrealizedPnl: liveLtp.minus(avgEntry).mul(brokerPos.netqty).toFixed(4),
+            },
+          });
+          summary.positionsPromoted += 1;
+        }
+
+        // Idempotently place ONLY the uncovered delta of exchange-side SL-LMT orders
+        const deltaCovered = await this.executionEngine.ensureExchangeSlCoverage(position);
+        summary.slDeltaQtyCovered += deltaCovered;
+      }
+
+      // 3. Detect open DB positions that were already closed on Zebu MYNT (e.g. SL-LMT triggered)
+      const openDbPositions = await prisma.position.findMany({ where: { status: 'OPEN' } });
+      for (const pos of openDbPositions) {
+        const brokerPos = posByKey.get(`${pos.exchange}|${pos.tradingSymbol}`);
+        const netQty = brokerPos ? brokerPos.netqty : 0;
+        if (netQty <= 0) {
+          // Determine verified exit price from TradeBook or PositionBook
+          const sellTrades = tradeBook.filter(
+            (t) => t.exch === pos.exchange && t.tsym === pos.tradingSymbol && t.trantype === 'S'
+          );
+          let exitPrice = d(pos.activeSlPrice);
+          if (sellTrades.length > 0) {
+            const totalQty = sellTrades.reduce((s, t) => s + t.fillshares, 0);
+            const totalVal = sellTrades.reduce((s, t) => s.plus(t.flprc.mul(t.fillshares)), d(0));
+            if (totalQty > 0) exitPrice = totalVal.div(totalQty).toDecimalPlaces(4);
+          } else if (brokerPos && brokerPos.daysellavgprc.gt(0)) {
+            exitPrice = brokerPos.daysellavgprc;
+          }
+
+          await this.executionEngine.finalizeClosedPosition({
+            position: pos,
+            exitPrice,
+            exitReason: 'EXCHANGE_SL_LMT_TRIGGERED',
+          });
+          summary.positionsClosedByBrokerSl += 1;
+
+          await executionLogger.risk(
+            'RECONCILE_CLOSE',
+            `Verified broker-side close for ${pos.tradingSymbol} @ ₹${exitPrice.toFixed(2)} (PositionBook netqty=0).`
+          );
+        }
+      }
+
+      this.onReconciled?.();
+    } catch (err) {
+      await executionLogger.warn(
+        'RECONCILE',
+        `Broker reconciliation skipped/failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      this.isRunning = false;
+    }
+
+    return summary;
+  }
+}

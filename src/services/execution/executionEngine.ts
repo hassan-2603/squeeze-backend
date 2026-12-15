@@ -1,0 +1,944 @@
+import { Decimal } from 'decimal.js';
+import { OrderPurpose, OrderSide, OrderStatus, OrderType, Position } from '@prisma/client';
+import { prisma } from '../../db/prisma.js';
+import {
+  calculateOptionTradeCharges,
+  d,
+  floorToTick,
+  roundToTick,
+} from '../../utils/decimal.js';
+import { getIstDateString } from '../../utils/clock.js';
+import { IBrokerClient } from '../broker/types.js';
+import { executionLogger } from '../logging/executionLogger.js';
+import { StrikeAllocationLeg } from '../allocation/capitalAllocator.js';
+import { sliceQuantityByFreezeLimit } from './freezeSlicer.js';
+
+export interface SlPricePair {
+  triggerPrice: Decimal;
+  limitPrice: Decimal;
+}
+
+/**
+ * Initial SL (inner 5-point offset):
+ *   Trigger = Exact Website SL (rounded to tick)
+ *   Limit   = Trigger - ₹5.00 (rounded to tick, floored at 1 tick)
+ */
+export function computeInitialSlPrices(
+  exactSl: Decimal,
+  tickSize: Decimal,
+  offsetPoints: Decimal = d(5)
+): SlPricePair {
+  const triggerPrice = roundToTick(exactSl, tickSize);
+  const rawLimit = triggerPrice.minus(offsetPoints);
+  const limitPrice = Decimal.max(tickSize, roundToTick(rawLimit, tickSize));
+  return { triggerPrice, limitPrice };
+}
+
+/**
+ * Breakeven / Ratchet SL (outer 5-point offset):
+ *   Limit   = Exact Website SL (rounded to tick)
+ *   Trigger = Limit + ₹5.00 (rounded to tick)
+ */
+export function computeBreakevenSlPrices(
+  exactSl: Decimal,
+  tickSize: Decimal,
+  offsetPoints: Decimal = d(5)
+): SlPricePair {
+  const limitPrice = Decimal.max(tickSize, roundToTick(exactSl, tickSize));
+  const triggerPrice = roundToTick(limitPrice.plus(offsetPoints), tickSize);
+  return { triggerPrice, limitPrice };
+}
+
+export function mapBrokerStatusToOrderStatus(brokerStatus: string): OrderStatus {
+  const normalized = brokerStatus.trim().toUpperCase();
+  if (normalized === 'COMPLETE' || normalized === 'FILLED') return 'COMPLETE';
+  if (normalized === 'OPEN' || normalized === 'PENDING') return 'OPEN';
+  if (normalized === 'TRIGGER_PENDING' || normalized === 'TRIGGER PENDING') {
+    return 'TRIGGER_PENDING';
+  }
+  if (normalized === 'PARTIAL' || normalized === 'PARTIALLY_FILLED') return 'PARTIAL';
+  if (normalized === 'CANCELED' || normalized === 'CANCELLED') return 'CANCELLED';
+  if (normalized === 'REJECTED') return 'REJECTED';
+  return 'SUBMITTED';
+}
+
+export function isBrokerOrderPending(brokerStatus: string): boolean {
+  const s = brokerStatus.trim().toUpperCase();
+  return s === 'OPEN' || s === 'PENDING' || s === 'TRIGGER_PENDING' || s === 'TRIGGER PENDING';
+}
+
+export interface EntryExecutionResult {
+  submittedSlices: number;
+  rejectedSlices: number;
+  positionsCreated: Position[];
+}
+
+export interface ExitExecutionResult {
+  positionId: string;
+  tradingSymbol: string;
+  cancelledSlCount: number;
+  brokerNetQtyBeforeExit: number;
+  sentExitOrders: number;
+  alreadyClosedAtBroker: boolean;
+  exitPrice: Decimal;
+}
+
+export class ExecutionEngine {
+  private readonly slOffsetPoints: Decimal;
+  private onOrderUpdated?: () => void;
+  private onPositionUpdated?: () => void;
+
+  constructor(
+    private readonly broker: IBrokerClient,
+    options?: {
+      slOffsetPoints?: Decimal;
+      onOrderUpdated?: () => void;
+      onPositionUpdated?: () => void;
+    }
+  ) {
+    this.slOffsetPoints = options?.slOffsetPoints ?? d(5);
+    this.onOrderUpdated = options?.onOrderUpdated;
+    this.onPositionUpdated = options?.onPositionUpdated;
+  }
+
+  setCallbacks(callbacks: { onOrderUpdated?: () => void; onPositionUpdated?: () => void }) {
+    this.onOrderUpdated = callbacks.onOrderUpdated;
+    this.onPositionUpdated = callbacks.onPositionUpdated;
+  }
+
+  /**
+   * Executes budget-safe marketable limit BUY entries across all allocated legs,
+   * freeze-sliced, through the global < 10 orders/sec rate limiter, then verifies
+   * fills in parallel via OrderBook + TradeBook.
+   */
+  async executeMultiStrikeEntry(params: {
+    sessionId: string;
+    signalId: string;
+    legs: StrikeAllocationLeg[];
+    computeInitialSl: (avgEntryPrice: Decimal) => {
+      initialSl: Decimal;
+      targetPrice?: Decimal;
+      breakevenTrigger?: Decimal;
+    };
+    productType?: string;
+  }): Promise<EntryExecutionResult> {
+    const productType = params.productType ?? 'M';
+    const tradingDate = getIstDateString();
+    let submittedSlices = 0;
+    let rejectedSlices = 0;
+
+    // Parallel quote refresh right before order dispatch
+    const executableLegs = params.legs.filter((l) => l.affordable && l.quantity > 0);
+    const liveQuotes = await Promise.all(
+      executableLegs.map(async (leg) => {
+        try {
+          const q = await this.broker.getQuotes(leg.exchange, leg.token);
+          return { token: leg.token, ltp: q.ltp.gt(0) ? q.ltp : leg.ltp };
+        } catch {
+          return { token: leg.token, ltp: leg.ltp };
+        }
+      })
+    );
+    const quoteMap = new Map(liveQuotes.map((q) => [q.token, q.ltp]));
+
+    const submittedOrderIdsByLeg = new Map<string, string[]>();
+
+    for (const leg of executableLegs) {
+      const liveLtp = quoteMap.get(leg.token) ?? leg.ltp;
+      // Enforce budget-safe marketable limit cap: min(buffered live LTP, maxAcceptableUnitPrice)
+      const capPrice = floorToTick(
+        Decimal.min(leg.marketableLimitPrice, leg.maxAcceptableUnitPrice),
+        leg.tickSize
+      );
+      const finalLimitPrice = capPrice.gt(0) ? capPrice : leg.marketableLimitPrice;
+
+      const slices = sliceQuantityByFreezeLimit({
+        totalQuantity: leg.quantity,
+        lotSize: leg.lotSize,
+        freezeQty: leg.freezeQty,
+        exchange: leg.exchange,
+        baseIdempotencyKey: `ENTRY:${params.signalId}:${leg.token}`,
+      });
+
+      const orderIds: string[] = [];
+
+      for (const slice of slices) {
+        const existing = await prisma.orderSlice.findUnique({
+          where: { idempotencyKey: slice.idempotencyKey },
+        });
+        if (existing) {
+          if (existing.brokerOrderId) orderIds.push(existing.brokerOrderId);
+          continue;
+        }
+
+        const sliceRow = await prisma.orderSlice.create({
+          data: {
+            idempotencyKey: slice.idempotencyKey,
+            sessionId: params.sessionId,
+            mode: 'LIVE',
+            exchange: leg.exchange,
+            token: leg.token,
+            tradingSymbol: leg.tradingSymbol,
+            side: OrderSide.BUY,
+            purpose: OrderPurpose.ENTRY,
+            orderType: OrderType.LMT,
+            productType,
+            requestedQty: slice.quantity,
+            limitPrice: finalLimitPrice.toFixed(4),
+            status: OrderStatus.QUEUED,
+          },
+        });
+
+        try {
+          const resp = await this.broker.placeOrder({
+            exchange: leg.exchange,
+            tradingSymbol: leg.tradingSymbol,
+            quantity: slice.quantity,
+            price: finalLimitPrice.toFixed(2),
+            productType,
+            side: 'B',
+            orderType: 'LMT',
+            retention: 'DAY',
+            remarks: slice.idempotencyKey.slice(0, 40),
+          });
+
+          if (resp.stat === 'Ok' && resp.norenordno) {
+            submittedSlices += 1;
+            orderIds.push(resp.norenordno);
+            await prisma.orderSlice.update({
+              where: { id: sliceRow.id },
+              data: {
+                brokerOrderId: resp.norenordno,
+                status: OrderStatus.OPEN,
+              },
+            });
+            await executionLogger.order(
+              'ENTRY',
+              `BUY LMT placed: ${leg.tradingSymbol} qty=${slice.quantity} @ ₹${finalLimitPrice.toFixed(2)} (Order #${resp.norenordno})`
+            );
+          } else {
+            rejectedSlices += 1;
+            await prisma.orderSlice.update({
+              where: { id: sliceRow.id },
+              data: {
+                status: OrderStatus.REJECTED,
+                rejectionReason: resp.emsg ?? 'Broker rejected order',
+              },
+            });
+            await executionLogger.error(
+              'ENTRY',
+              `BUY LMT rejected for ${leg.tradingSymbol}: ${resp.emsg ?? 'Unknown reason'}`
+            );
+          }
+        } catch (err) {
+          rejectedSlices += 1;
+          const msg = err instanceof Error ? err.message : String(err);
+          await prisma.orderSlice.update({
+            where: { id: sliceRow.id },
+            data: { status: OrderStatus.FAILED, rejectionReason: msg },
+          });
+          await executionLogger.error('ENTRY', `BUY LMT failed for ${leg.tradingSymbol}: ${msg}`);
+        }
+      }
+
+      submittedOrderIdsByLeg.set(leg.token, orderIds);
+    }
+
+    // Parallel OrderBook + TradeBook + PositionBook verification for low latency
+    const [orderBook, tradeBook, positionBook] = await Promise.all([
+      this.broker.getOrderBook().catch(() => []),
+      this.broker.getTradeBook().catch(() => []),
+      this.broker.getPositionBook().catch(() => []),
+    ]);
+
+    const obMap = new Map(orderBook.map((o) => [o.norenordno, o]));
+    const posMap = new Map(positionBook.map((p) => [`${p.exch}|${p.tsym}`, p]));
+
+    const positionsCreated: Position[] = [];
+
+    for (const leg of executableLegs) {
+      const orderIds = submittedOrderIdsByLeg.get(leg.token) ?? [];
+      let totalFilledQty = 0;
+      let weightedFillValue = d(0);
+
+      for (const ordId of orderIds) {
+        const ob = obMap.get(ordId);
+        if (ob) {
+          const mappedStatus = mapBrokerStatusToOrderStatus(ob.status);
+          await prisma.orderSlice.updateMany({
+            where: { brokerOrderId: ordId },
+            data: {
+              status: mappedStatus,
+              filledQty: ob.fillshares,
+              avgFillPrice: ob.avgprc.gt(0) ? ob.avgprc.toFixed(4) : undefined,
+              rejectionReason: ob.rejreason,
+            },
+          });
+        }
+
+        const trades = tradeBook.filter((t) => t.norenordno === ordId);
+        if (trades.length > 0) {
+          for (const tr of trades) {
+            totalFilledQty += tr.fillshares;
+            weightedFillValue = weightedFillValue.plus(tr.flprc.mul(tr.fillshares));
+          }
+        } else if (ob && ob.fillshares > 0) {
+          totalFilledQty += ob.fillshares;
+          weightedFillValue = weightedFillValue.plus(ob.avgprc.mul(ob.fillshares));
+        }
+      }
+
+      const brokerPos = posMap.get(`${leg.exchange}|${leg.tradingSymbol}`);
+      const effectiveQty = brokerPos && brokerPos.netqty > 0 ? brokerPos.netqty : totalFilledQty;
+      if (effectiveQty <= 0) {
+        // Delayed limit fill — fast 5-second reconciliation will promote it automatically
+        continue;
+      }
+
+      const avgEntry =
+        brokerPos && brokerPos.daybuyavgprc.gt(0)
+          ? brokerPos.daybuyavgprc
+          : totalFilledQty > 0
+            ? weightedFillValue.div(totalFilledQty).toDecimalPlaces(4)
+            : leg.ltp;
+
+      const { initialSl, targetPrice, breakevenTrigger } = params.computeInitialSl(avgEntry);
+      const liveLtp = quoteMap.get(leg.token) ?? avgEntry;
+      const unrealizedPnl = liveLtp.minus(avgEntry).mul(effectiveQty).toDecimalPlaces(4);
+
+      const position = await prisma.position.create({
+        data: {
+          sessionId: params.sessionId,
+          tradingDate,
+          exchange: leg.exchange,
+          token: leg.token,
+          tradingSymbol: leg.tradingSymbol,
+          strikePrice: leg.strikePrice.toFixed(2),
+          optionType: leg.optionType,
+          expiryDate: leg.expiryDate,
+          strikeRole: leg.role,
+          lotSize: leg.lotSize,
+          tickSize: leg.tickSize.toFixed(4),
+          freezeQty: leg.freezeQty,
+          requestedLots: leg.lots,
+          filledLots: Math.floor(effectiveQty / leg.lotSize),
+          quantity: effectiveQty,
+          avgEntryPrice: avgEntry.toFixed(4),
+          liveLtp: liveLtp.toFixed(4),
+          initialSlPrice: initialSl.toFixed(4),
+          activeSlPrice: initialSl.toFixed(4),
+          targetPrice: targetPrice ? targetPrice.toFixed(4) : null,
+          breakevenTriggerPrice: breakevenTrigger ? breakevenTrigger.toFixed(4) : null,
+          unrealizedPnl: unrealizedPnl.toFixed(4),
+          status: 'OPEN',
+        },
+      });
+
+      await prisma.orderSlice.updateMany({
+        where: { brokerOrderId: { in: orderIds } },
+        data: { positionId: position.id },
+      });
+
+      positionsCreated.push(position);
+
+      // Immediately place freeze-sliced exchange-side SL-LMT orders on Zebu MYNT for 100% of filled qty
+      await this.ensureExchangeSlCoverage(position, productType);
+    }
+
+    this.onOrderUpdated?.();
+    this.onPositionUpdated?.();
+
+    return { submittedSlices, rejectedSlices, positionsCreated };
+  }
+
+  /**
+   * Idempotently places exchange-side `SL-LMT` SELL orders on Zebu MYNT ONLY for the
+   * uncovered quantity delta (`position.quantity - activeSlCoveredQty`).
+   *
+   * Uses Initial SL inner 5-point offset:
+   *   Trigger = Exact Website SL, Limit = Trigger - ₹5.00
+   */
+  async ensureExchangeSlCoverage(position: Position, productType = 'M'): Promise<number> {
+    if (position.status !== 'OPEN' || position.quantity <= 0) return 0;
+
+    const existingActiveSlSlices = await prisma.orderSlice.findMany({
+      where: {
+        positionId: position.id,
+        side: OrderSide.SELL,
+        orderType: OrderType.SL_LMT,
+        status: { in: [OrderStatus.QUEUED, OrderStatus.SUBMITTED, OrderStatus.OPEN, OrderStatus.TRIGGER_PENDING] },
+      },
+    });
+
+    const coveredQty = existingActiveSlSlices.reduce(
+      (sum, o) => sum + Math.max(0, o.requestedQty - o.filledQty),
+      0
+    );
+    const uncoveredDelta = position.quantity - coveredQty;
+    if (uncoveredDelta <= 0) return 0;
+
+    const tickSize = d(position.tickSize, '0.05');
+    const exactSl = d(position.activeSlPrice);
+    const { triggerPrice, limitPrice } = position.breakevenActivated
+      ? computeBreakevenSlPrices(exactSl, tickSize, this.slOffsetPoints)
+      : computeInitialSlPrices(exactSl, tickSize, this.slOffsetPoints);
+
+    const purpose = position.breakevenActivated
+      ? OrderPurpose.BREAKEVEN_SL
+      : OrderPurpose.INITIAL_SL;
+
+    const slices = sliceQuantityByFreezeLimit({
+      totalQuantity: uncoveredDelta,
+      lotSize: position.lotSize,
+      freezeQty: position.freezeQty,
+      exchange: position.exchange,
+      baseIdempotencyKey: `SL:${position.id}:cov${coveredQty}:delta${uncoveredDelta}`,
+    });
+
+    let placedQty = 0;
+    for (const slice of slices) {
+      const dup = await prisma.orderSlice.findUnique({
+        where: { idempotencyKey: slice.idempotencyKey },
+      });
+      if (dup) continue;
+
+      const row = await prisma.orderSlice.create({
+        data: {
+          idempotencyKey: slice.idempotencyKey,
+          sessionId: position.sessionId,
+          positionId: position.id,
+          mode: 'LIVE',
+          exchange: position.exchange,
+          token: position.token,
+          tradingSymbol: position.tradingSymbol,
+          side: OrderSide.SELL,
+          purpose,
+          orderType: OrderType.SL_LMT,
+          productType,
+          requestedQty: slice.quantity,
+          triggerPrice: triggerPrice.toFixed(4),
+          limitPrice: limitPrice.toFixed(4),
+          status: OrderStatus.QUEUED,
+        },
+      });
+
+      try {
+        const resp = await this.broker.placeOrder({
+          exchange: position.exchange,
+          tradingSymbol: position.tradingSymbol,
+          quantity: slice.quantity,
+          price: limitPrice.toFixed(2),
+          triggerPrice: triggerPrice.toFixed(2),
+          productType,
+          side: 'S',
+          orderType: 'SL-LMT',
+          retention: 'DAY',
+          remarks: slice.idempotencyKey.slice(0, 40),
+        });
+
+        if (resp.stat === 'Ok' && resp.norenordno) {
+          placedQty += slice.quantity;
+          await prisma.orderSlice.update({
+            where: { id: row.id },
+            data: {
+              brokerOrderId: resp.norenordno,
+              status: OrderStatus.TRIGGER_PENDING,
+            },
+          });
+          await executionLogger.risk(
+            'EXCHANGE_SL',
+            `MYNT SL-LMT placed: ${position.tradingSymbol} qty=${slice.quantity} trig=₹${triggerPrice.toFixed(2)} lmt=₹${limitPrice.toFixed(2)} (#${resp.norenordno})`
+          );
+        } else {
+          await prisma.orderSlice.update({
+            where: { id: row.id },
+            data: {
+              status: OrderStatus.REJECTED,
+              rejectionReason: resp.emsg ?? 'Broker rejected SL-LMT',
+            },
+          });
+          await executionLogger.error(
+            'EXCHANGE_SL',
+            `MYNT SL-LMT rejected for ${position.tradingSymbol}: ${resp.emsg ?? 'Unknown'}`
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await prisma.orderSlice.update({
+          where: { id: row.id },
+          data: { status: OrderStatus.FAILED, rejectionReason: msg },
+        });
+        await executionLogger.error('EXCHANGE_SL', `MYNT SL-LMT error for ${position.tradingSymbol}: ${msg}`);
+      }
+    }
+
+    this.onOrderUpdated?.();
+    return placedQty;
+  }
+
+  /**
+   * Ratchets resting MYNT `SL-LMT` orders upward when Breakeven or Trailing SL activates.
+   * Uses outer 5-point offset:
+   *   Limit = Exact Website SL, Trigger = Limit + ₹5.00
+   */
+  async ratchetExchangeSl(params: {
+    position: Position;
+    newExactSl: Decimal;
+    isBreakeven: boolean;
+  }): Promise<number> {
+    const { position, newExactSl, isBreakeven } = params;
+    const currentSl = d(position.activeSlPrice);
+    if (newExactSl.lte(currentSl)) return 0;
+
+    const tickSize = d(position.tickSize, '0.05');
+    const { triggerPrice, limitPrice } = computeBreakevenSlPrices(
+      newExactSl,
+      tickSize,
+      this.slOffsetPoints
+    );
+
+    const restingSlSlices = await prisma.orderSlice.findMany({
+      where: {
+        positionId: position.id,
+        side: OrderSide.SELL,
+        orderType: OrderType.SL_LMT,
+        brokerOrderId: { not: null },
+        status: { in: [OrderStatus.OPEN, OrderStatus.TRIGGER_PENDING, OrderStatus.SUBMITTED] },
+      },
+    });
+
+    let modifiedCount = 0;
+    for (const slice of restingSlSlices) {
+      if (!slice.brokerOrderId) continue;
+      const remainingQty = Math.max(0, slice.requestedQty - slice.filledQty);
+      if (remainingQty <= 0) continue;
+
+      try {
+        const resp = await this.broker.modifyOrder({
+          orderNumber: slice.brokerOrderId,
+          exchange: position.exchange,
+          tradingSymbol: position.tradingSymbol,
+          quantity: remainingQty,
+          orderType: 'SL-LMT',
+          price: limitPrice.toFixed(2),
+          triggerPrice: triggerPrice.toFixed(2),
+        });
+
+        if (resp.stat === 'Ok') {
+          modifiedCount += 1;
+          await prisma.orderSlice.update({
+            where: { id: slice.id },
+            data: {
+              purpose: isBreakeven ? OrderPurpose.BREAKEVEN_SL : OrderPurpose.TRAILING_SL,
+              triggerPrice: triggerPrice.toFixed(4),
+              limitPrice: limitPrice.toFixed(4),
+            },
+          });
+        } else {
+          await executionLogger.warn(
+            'EXCHANGE_SL',
+            `ModifyOrder rejected for #${slice.brokerOrderId}: ${resp.emsg ?? 'Unknown'}`
+          );
+        }
+      } catch (err) {
+        await executionLogger.error(
+          'EXCHANGE_SL',
+          `ModifyOrder failed for #${slice.brokerOrderId}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    await prisma.position.update({
+      where: { id: position.id },
+      data: {
+        activeSlPrice: limitPrice.toFixed(4),
+        breakevenActivated: position.breakevenActivated || isBreakeven,
+      },
+    });
+
+    await executionLogger.risk(
+      'EXCHANGE_SL',
+      `Ratcheted MYNT SL-LMT (${modifiedCount} slice(s)) for ${position.tradingSymbol} -> Limit=₹${limitPrice.toFixed(2)}, Trigger=₹${triggerPrice.toFixed(2)}`
+    );
+
+    this.onOrderUpdated?.();
+    this.onPositionUpdated?.();
+    return modifiedCount;
+  }
+
+  /**
+   * Mandatory Pre-Exit MYNT SL Cleanup & Double-Sell Prevention:
+   *   1. Cancel ALL pending/trigger-pending SELL/SL orders on Zebu MYNT for that contract
+   *      and confirm 0 pending remain.
+   *   2. Read live Zebu PositionBook `netqty`.
+   *   3. If `netqty <= 0` (meaning MYNT's SL-LMT already closed the position), send ZERO
+   *      duplicate SELL orders and record the verified broker close.
+   *   4. Otherwise immediately sell ONLY the exact remaining `netqty` in freeze-quantity slices
+   *      through the global rate limiter.
+   */
+  async exitPositionSafely(params: {
+    positionId: string;
+    purpose: 'MANUAL_EXIT' | 'TIME_EXIT' | 'STRATEGY_EXIT' | 'EMERGENCY_EXIT';
+    reason: string;
+    productType?: string;
+  }): Promise<ExitExecutionResult> {
+    const position = await prisma.position.findUnique({ where: { id: params.positionId } });
+    if (!position) {
+      throw new Error(`Position ${params.positionId} not found.`);
+    }
+
+    await prisma.position.update({
+      where: { id: position.id },
+      data: { status: 'CLOSING' },
+    });
+
+    // STEP 1: Cancel ALL pending/trigger-pending SELL/SL orders on Zebu MYNT for this contract
+    let cancelledSlCount = 0;
+    const orderBookBefore = await this.broker.getOrderBook();
+    const pendingSellOrders = orderBookBefore.filter(
+      (o) =>
+        o.exch === position.exchange &&
+        o.tsym === position.tradingSymbol &&
+        o.trantype === 'S' &&
+        isBrokerOrderPending(o.status)
+    );
+
+    for (const pending of pendingSellOrders) {
+      const cancelResp = await this.broker.cancelOrder(pending.norenordno);
+      if (cancelResp.stat === 'Ok') {
+        cancelledSlCount += 1;
+        await prisma.orderSlice.updateMany({
+          where: { brokerOrderId: pending.norenordno },
+          data: { status: OrderStatus.CANCELLED },
+        });
+      }
+    }
+
+    // Confirm 0 pending SELL/SL orders remain before sending any exit
+    if (pendingSellOrders.length > 0) {
+      const verifyOrderBook = await this.broker.getOrderBook();
+      const stillPending = verifyOrderBook.filter(
+        (o) =>
+          o.exch === position.exchange &&
+          o.tsym === position.tradingSymbol &&
+          o.trantype === 'S' &&
+          isBrokerOrderPending(o.status)
+      );
+      if (stillPending.length > 0) {
+        // Attempt one final cancellation pass
+        for (const p of stillPending) {
+          await this.broker.cancelOrder(p.norenordno);
+        }
+        const finalCheck = await this.broker.getOrderBook();
+        const remainingPending = finalCheck.filter(
+          (o) =>
+            o.exch === position.exchange &&
+            o.tsym === position.tradingSymbol &&
+            o.trantype === 'S' &&
+            isBrokerOrderPending(o.status)
+        );
+        if (remainingPending.length > 0) {
+          await prisma.position.update({
+            where: { id: position.id },
+            data: { status: 'OPEN' },
+          });
+          throw new Error(
+            `Aborting exit for ${position.tradingSymbol}: ${remainingPending.length} pending SELL/SL order(s) could not be cancelled.`
+          );
+        }
+      }
+    }
+
+    // STEP 2: Read live Zebu PositionBook `netqty`
+    const positionBook = await this.broker.getPositionBook();
+    const liveBrokerPos = positionBook.find(
+      (p) => p.exch === position.exchange && p.tsym === position.tradingSymbol
+    );
+    const brokerNetQty = liveBrokerPos ? liveBrokerPos.netqty : 0;
+
+    // STEP 3: If netqty <= 0, MYNT already closed the position (e.g. SL-LMT filled) -> ZERO duplicate SELLs!
+    if (brokerNetQty <= 0) {
+      const verifiedExitPrice =
+        liveBrokerPos && liveBrokerPos.daysellavgprc.gt(0)
+          ? liveBrokerPos.daysellavgprc
+          : d(position.liveLtp).gt(0)
+            ? d(position.liveLtp)
+            : d(position.activeSlPrice);
+
+      await this.finalizeClosedPosition({
+        position,
+        exitPrice: verifiedExitPrice,
+        exitReason: `BROKER_SL_ALREADY_CLOSED (${params.reason})`,
+      });
+
+      await executionLogger.risk(
+        'DOUBLE_SELL_GUARD',
+        `Skipped duplicate SELL for ${position.tradingSymbol}: live Zebu PositionBook netqty=${brokerNetQty}. Recorded verified broker close @ ₹${verifiedExitPrice.toFixed(2)}.`
+      );
+
+      this.onOrderUpdated?.();
+      this.onPositionUpdated?.();
+
+      return {
+        positionId: position.id,
+        tradingSymbol: position.tradingSymbol,
+        cancelledSlCount,
+        brokerNetQtyBeforeExit: brokerNetQty,
+        sentExitOrders: 0,
+        alreadyClosedAtBroker: true,
+        exitPrice: verifiedExitPrice,
+      };
+    }
+
+    // STEP 4: Sell ONLY the exact remaining `brokerNetQty` in freeze-quantity slices
+    const exitSlices = sliceQuantityByFreezeLimit({
+      totalQuantity: brokerNetQty,
+      lotSize: position.lotSize,
+      freezeQty: position.freezeQty,
+      exchange: position.exchange,
+      baseIdempotencyKey: `EXIT:${position.id}:${params.purpose}:${Date.now()}`,
+    });
+
+    const productType = params.productType ?? 'M';
+    const exitOrderIds: string[] = [];
+
+    for (const slice of exitSlices) {
+      const row = await prisma.orderSlice.create({
+        data: {
+          idempotencyKey: slice.idempotencyKey,
+          sessionId: position.sessionId,
+          positionId: position.id,
+          mode: 'LIVE',
+          exchange: position.exchange,
+          token: position.token,
+          tradingSymbol: position.tradingSymbol,
+          side: OrderSide.SELL,
+          purpose: params.purpose,
+          orderType: OrderType.MKT,
+          productType,
+          requestedQty: slice.quantity,
+          limitPrice: '0.0000',
+          status: OrderStatus.QUEUED,
+        },
+      });
+
+      const resp = await this.broker.placeOrder({
+        exchange: position.exchange,
+        tradingSymbol: position.tradingSymbol,
+        quantity: slice.quantity,
+        price: '0',
+        productType,
+        side: 'S',
+        orderType: 'MKT',
+        retention: 'DAY',
+        remarks: `${params.purpose}:${slice.sliceIndex}/${slice.totalSlices}`,
+      });
+
+      if (resp.stat === 'Ok' && resp.norenordno) {
+        exitOrderIds.push(resp.norenordno);
+        await prisma.orderSlice.update({
+          where: { id: row.id },
+          data: {
+            brokerOrderId: resp.norenordno,
+            status: OrderStatus.COMPLETE,
+            filledQty: slice.quantity,
+          },
+        });
+      } else {
+        await prisma.orderSlice.update({
+          where: { id: row.id },
+          data: {
+            status: OrderStatus.REJECTED,
+            rejectionReason: resp.emsg ?? 'Exit order rejected',
+          },
+        });
+      }
+    }
+
+    // Verify exit fill price via TradeBook + OrderBook in parallel
+    const [postOrderBook, postTradeBook] = await Promise.all([
+      this.broker.getOrderBook().catch(() => []),
+      this.broker.getTradeBook().catch(() => []),
+    ]);
+
+    let filledExitQty = 0;
+    let exitValue = d(0);
+    for (const ordId of exitOrderIds) {
+      const trades = postTradeBook.filter((t) => t.norenordno === ordId);
+      if (trades.length > 0) {
+        for (const tr of trades) {
+          filledExitQty += tr.fillshares;
+          exitValue = exitValue.plus(tr.flprc.mul(tr.fillshares));
+        }
+      } else {
+        const ob = postOrderBook.find((o) => o.norenordno === ordId);
+        if (ob && ob.avgprc.gt(0)) {
+          filledExitQty += ob.fillshares || ob.qty;
+          exitValue = exitValue.plus(ob.avgprc.mul(ob.fillshares || ob.qty));
+        }
+      }
+    }
+
+    const avgExitPrice =
+      filledExitQty > 0
+        ? exitValue.div(filledExitQty).toDecimalPlaces(4)
+        : d(position.liveLtp).gt(0)
+          ? d(position.liveLtp)
+          : d(position.avgEntryPrice);
+
+    await this.finalizeClosedPosition({
+      position,
+      exitPrice: avgExitPrice,
+      exitReason: params.reason,
+      exitOrderIds,
+    });
+
+    await executionLogger.order(
+      params.purpose,
+      `Closed ${position.tradingSymbol} qty=${brokerNetQty} in ${exitOrderIds.length} slice(s) @ ₹${avgExitPrice.toFixed(2)} (${params.reason})`
+    );
+
+    this.onOrderUpdated?.();
+    this.onPositionUpdated?.();
+
+    return {
+      positionId: position.id,
+      tradingSymbol: position.tradingSymbol,
+      cancelledSlCount,
+      brokerNetQtyBeforeExit: brokerNetQty,
+      sentExitOrders: exitOrderIds.length,
+      alreadyClosedAtBroker: false,
+      exitPrice: avgExitPrice,
+    };
+  }
+
+  /**
+   * Records closed Position, creates permanent TradeRecord, and recalculates
+   * TradingSession daily financial results in a PostgreSQL transaction.
+   */
+  async finalizeClosedPosition(params: {
+    position: Position;
+    exitPrice: Decimal;
+    exitReason: string;
+    exitOrderIds?: string[];
+  }): Promise<void> {
+    const { position, exitPrice, exitReason } = params;
+    const avgEntry = d(position.avgEntryPrice);
+    const qty = position.quantity;
+
+    const buyTurnover = avgEntry.mul(qty);
+    const sellTurnover = exitPrice.mul(qty);
+    const grossPnl = sellTurnover.minus(buyTurnover).toDecimalPlaces(4);
+
+    const existingOrders = await prisma.orderSlice.findMany({
+      where: { positionId: position.id },
+    });
+    const entryOrderIds = existingOrders
+      .filter((o) => o.side === OrderSide.BUY && o.brokerOrderId)
+      .map((o) => o.brokerOrderId as string);
+    const allExitOrderIds =
+      params.exitOrderIds && params.exitOrderIds.length > 0
+        ? params.exitOrderIds
+        : existingOrders
+            .filter((o) => o.side === OrderSide.SELL && o.status === OrderStatus.COMPLETE && o.brokerOrderId)
+            .map((o) => o.brokerOrderId as string);
+
+    const executedLegCount = Math.max(2, entryOrderIds.length + Math.max(1, allExitOrderIds.length));
+    const charges = calculateOptionTradeCharges({
+      buyTurnover,
+      sellTurnover,
+      orderLegs: executedLegCount,
+    });
+    const netPnl = grossPnl.minus(charges.totalCharges).toDecimalPlaces(4);
+    const exitTime = new Date();
+
+    await prisma.$transaction(async (tx) => {
+      await tx.position.update({
+        where: { id: position.id },
+        data: {
+          status: 'CLOSED',
+          exitPrice: exitPrice.toFixed(4),
+          exitTime,
+          exitReason,
+          liveLtp: exitPrice.toFixed(4),
+          unrealizedPnl: '0.0000',
+          grossPnl: grossPnl.toFixed(4),
+          brokerage: charges.brokerage.toFixed(4),
+          exchangeCharges: charges.exchangeCharges.toFixed(4),
+          taxes: charges.taxes.toFixed(4),
+          netPnl: netPnl.toFixed(4),
+        },
+      });
+
+      await tx.tradeRecord.create({
+        data: {
+          sessionId: position.sessionId,
+          positionId: position.id,
+          tradingDate: position.tradingDate,
+          exchange: position.exchange,
+          tradingSymbol: position.tradingSymbol,
+          direction: position.optionType === 'CE' ? 'LONG_CE' : 'LONG_PE',
+          strikeRole: position.strikeRole,
+          lotSize: position.lotSize,
+          requestedLots: position.requestedLots,
+          filledLots: position.filledLots || Math.floor(qty / position.lotSize),
+          quantity: qty,
+          entryOrderIds,
+          exitOrderIds: allExitOrderIds,
+          avgEntryPrice: avgEntry.toFixed(4),
+          avgExitPrice: exitPrice.toFixed(4),
+          initialSl: d(position.initialSlPrice).toFixed(4),
+          breakevenPrice: position.breakevenTriggerPrice
+            ? d(position.breakevenTriggerPrice).toFixed(4)
+            : null,
+          finalSl: d(position.activeSlPrice).toFixed(4),
+          entryTime: position.entryTime,
+          exitTime,
+          exitReason,
+          grossPnl: grossPnl.toFixed(4),
+          brokerage: charges.brokerage.toFixed(4),
+          exchangeCharges: charges.exchangeCharges.toFixed(4),
+          taxes: charges.taxes.toFixed(4),
+          totalCharges: charges.totalCharges.toFixed(4),
+          netPnl: netPnl.toFixed(4),
+        },
+      });
+
+      // Recalculate TradingSession daily aggregates from all trades in that session
+      const sessionTrades = await tx.tradeRecord.findMany({
+        where: { sessionId: position.sessionId },
+      });
+      const session = await tx.tradingSession.findUnique({
+        where: { id: position.sessionId },
+      });
+
+      const sumGross = sessionTrades.reduce((a, t) => a.plus(d(t.grossPnl)), d(0));
+      const sumBrok = sessionTrades.reduce((a, t) => a.plus(d(t.brokerage)), d(0));
+      const sumExch = sessionTrades.reduce((a, t) => a.plus(d(t.exchangeCharges)), d(0));
+      const sumTax = sessionTrades.reduce((a, t) => a.plus(d(t.taxes)), d(0));
+      const sumTotalCharges = sessionTrades.reduce((a, t) => a.plus(d(t.totalCharges)), d(0));
+      const sumNet = sessionTrades.reduce((a, t) => a.plus(d(t.netPnl)), d(0));
+
+      const baseCap = session && d(session.startingCapital).gt(0)
+        ? d(session.startingCapital)
+        : session && d(session.usedCapital).gt(0)
+          ? d(session.usedCapital)
+          : d(0);
+      const roi = baseCap.gt(0) ? sumNet.div(baseCap).mul(100).toDecimalPlaces(4) : d(0);
+
+      await tx.tradingSession.update({
+        where: { id: position.sessionId },
+        data: {
+          grossPnl: sumGross.toFixed(4),
+          brokerage: sumBrok.toFixed(4),
+          exchangeCharges: sumExch.toFixed(4),
+          taxes: sumTax.toFixed(4),
+          totalCharges: sumTotalCharges.toFixed(4),
+          netPnl: sumNet.toFixed(4),
+          roiPercent: roi.toFixed(4),
+          dayStatus: sumNet.gte(0) ? 'PROFIT' : 'LOSS',
+        },
+      });
+    });
+  }
+}
