@@ -2,7 +2,7 @@ import EventEmitter from 'node:events';
 import WebSocket from 'ws';
 import { env } from '../../config/env.js';
 import { d } from '../../utils/decimal.js';
-import { getIstDateString } from '../../utils/clock.js';
+import { getIstClock, getIstDateString } from '../../utils/clock.js';
 import { CandleBar, MarketTick, ZebuSessionBundle } from './types.js';
 
 export type FeedHealth = 'LIVE' | 'STALE';
@@ -252,6 +252,12 @@ export class ZebuMarketWsClient extends EventEmitter {
   }
 
   private updateIndexCandle(tick: MarketTick): void {
+    // Only build 1-minute SENSEX candles during official Indian market hours (09:15–15:30 IST)
+    const ist = getIstClock(new Date(tick.timestampMs));
+    if (ist.minutesFromMidnight < 9 * 60 + 15 || ist.minutesFromMidnight > 15 * 60 + 30) {
+      return;
+    }
+
     const bucketTime = Math.floor(tick.timestampMs / 60_000) * 60;
     const tradingDate = getIstDateString(new Date(tick.timestampMs));
 
