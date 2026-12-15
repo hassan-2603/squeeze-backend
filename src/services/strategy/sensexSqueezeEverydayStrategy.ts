@@ -204,7 +204,8 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
       if (this.processedBuckets.has(c.bucketTime)) continue;
       this.processedBuckets.add(c.bucketTime);
       this.completedCandles.push(c);
-      if (!this.openingReference && bucketToIstMinutes(c.bucketTime) >= 9 * 60 + 15) {
+      // Check 8: Only capture Opening Reference from the official 09:15 candle (never from a late login candle)
+      if (!this.openingReference && bucketToIstMinutes(c.bucketTime) === 9 * 60 + 15) {
         this.openingReference = c.open;
       }
     }
@@ -266,7 +267,8 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
     this.processedBuckets.add(candle.bucketTime);
 
     const candleMin = bucketToIstMinutes(candle.bucketTime);
-    if (!this.openingReference && candleMin >= 9 * 60 + 15) {
+    // Check 8: Official 09:15 opening candle only — late login after 09:15:10 must NEVER use login-time price
+    if (!this.openingReference && candleMin === 9 * 60 + 15) {
       this.openingReference = candle.open;
     }
 

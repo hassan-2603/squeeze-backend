@@ -109,6 +109,19 @@ export class StrategyEngine {
           strategyStatus: this.strategy.getState().status,
         },
       });
+    } else if (d(session.startingCapital).lte(0)) {
+      // Check 7: Refresh earlier ₹0 morning BOD snapshot from live Zebu Limits
+      try {
+        const limits = await this.broker.getLimits();
+        if (limits.availableMargin.gt(0)) {
+          session = await prisma.tradingSession.update({
+            where: { id: session.id },
+            data: { startingCapital: limits.availableMargin.toFixed(4) },
+          });
+        }
+      } catch {
+        // Broker may not be connected yet
+      }
     }
     return session;
   }

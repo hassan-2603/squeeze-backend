@@ -1,0 +1,203 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { d } from '../src/utils/decimal.js';
+import { getIstClock } from '../src/utils/clock.js';
+import { prisma } from '../src/db/prisma.js';
+import { IBrokerClient } from '../src/services/broker/types.js';
+import { ZebuMarketWsClient } from '../src/services/broker/zebuWsClient.js';
+import { ExecutionEngine } from '../src/services/execution/executionEngine.js';
+import { ReconciliationService } from '../src/services/execution/reconciliationService.js';
+import { SensexSqueezeEverydayStrategy } from '../src/services/strategy/sensexSqueezeEverydayStrategy.js';
+
+describe('Production Real-Money Checklist (Checks 3, 5, 8)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('Check 3: flags RECONCILIATION_REQUIRED for unrelated external broker positions', async () => {
+    const mockBroker: Partial<IBrokerClient> = {
+      getOrderBook: vi.fn().mockResolvedValue([]),
+      getTradeBook: vi.fn().mockResolvedValue([]),
+      getPositionBook: vi.fn().mockResolvedValue([
+        {
+          exch: 'BFO',
+          tsym: 'SENSEX26D1785000CE',
+          token: '829999',
+          prd: 'M',
+          netqty: 60, // External manual position our strategy never opened!
+          daybuyqty: 60,
+          daysellqty: 0,
+          daybuyavgprc: d('150'),
+          daysellavgprc: d('0'),
+          lp: d('155'),
+          rpnl: d('0'),
+          urmtom: d('300'),
+        },
+      ]),
+    };
+
+    vi.spyOn(prisma.orderSlice, 'findMany').mockResolvedValue([]);
+    vi.spyOn(prisma.position, 'findMany').mockResolvedValue([]);
+    vi.spyOn(prisma.executionLog, 'create').mockResolvedValue({
+      id: 'log-ext',
+      level: 'WARN',
+      category: 'RECONCILIATION_REQUIRED',
+      message: '',
+      metadata: null,
+      createdAt: new Date(),
+    } as never);
+
+    const strategy = new SensexSqueezeEverydayStrategy();
+    strategy.resetForNewSession('2026-12-16');
+    const ws = new ZebuMarketWsClient();
+    const exec = new ExecutionEngine(mockBroker as IBrokerClient);
+    const recon = new ReconciliationService(mockBroker as IBrokerClient, ws, exec, () => strategy);
+
+    const summary = await recon.reconcileNow();
+    expect(summary.externalUnmatchedPositions).toBe(1);
+    expect(strategy.getState().status).toBe('RECONCILIATION_REQUIRED');
+  });
+
+  it('Check 5: exitPositionSafely sells ONLY Math.min(localOpenQty, brokerNetQty) to protect external holdings', async () => {
+    const placeOrder = vi.fn().mockResolvedValue({ stat: 'Ok', norenordno: 'EXIT-1', raw: {} });
+    const mockBroker: Partial<IBrokerClient> = {
+      getOrderBook: vi.fn().mockResolvedValue([]),
+      getTradeBook: vi.fn().mockResolvedValue([
+        {
+          norenordno: 'EXIT-1',
+          exch: 'BFO',
+          tsym: 'SENSEX26D1784500CE',
+          trantype: 'S',
+          fillshares: 100,
+          flprc: d('250'),
+        },
+      ]),
+      getPositionBook: vi
+        .fn()
+        .mockResolvedValueOnce([
+          {
+            exch: 'BFO',
+            tsym: 'SENSEX26D1784500CE',
+            token: '824485',
+            prd: 'M',
+            netqty: 300, // Broker holds 300 (100 strategy + 200 external)
+            daybuyqty: 300,
+            daysellqty: 0,
+            daybuyavgprc: d('200'),
+            daysellavgprc: d('0'),
+            lp: d('250'),
+            rpnl: d('0'),
+            urmtom: d('15000'),
+          },
+        ])
+        .mockResolvedValueOnce([
+          {
+            exch: 'BFO',
+            tsym: 'SENSEX26D1784500CE',
+            token: '824485',
+            prd: 'M',
+            netqty: 0,
+            daybuyqty: 100,
+            daysellqty: 100,
+            daybuyavgprc: d('200'),
+            daysellavgprc: d('250'),
+            lp: d('250'),
+            rpnl: d('5000'),
+            urmtom: d('0'),
+          },
+        ]),
+      getQuotes: vi.fn().mockResolvedValue({ exchange: 'BFO', token: '824485', ltp: d('250') }),
+      placeOrder,
+      cancelOrder: vi.fn().mockResolvedValue({ stat: 'Ok', raw: {} }),
+    };
+
+    const mockPos = {
+      id: 'pos-cap',
+      sessionId: 'sess-1',
+      tradingDate: '2026-12-16',
+      exchange: 'BFO',
+      token: '824485',
+      tradingSymbol: 'SENSEX26D1784500CE',
+      lotSize: 20,
+      tickSize: d('0.05'),
+      freezeQty: 1000,
+      quantity: 100, // Local strategy open qty = 100
+      avgEntryPrice: d('200'),
+      liveLtp: d('250'),
+      activeSlPrice: d('100'),
+      status: 'OPEN',
+    };
+
+    vi.spyOn(prisma.position, 'findUnique').mockResolvedValue(mockPos as never);
+    vi.spyOn(prisma.position, 'update').mockResolvedValue(mockPos as never);
+    vi.spyOn(prisma.orderSlice, 'create').mockResolvedValue({ id: 'slice-1' } as never);
+    vi.spyOn(prisma.orderSlice, 'update').mockResolvedValue({} as never);
+    vi.spyOn(prisma.orderSlice, 'updateMany').mockResolvedValue({ count: 1 } as never);
+    vi.spyOn(prisma.executionLog, 'create').mockResolvedValue({
+      id: 'log-exit',
+      level: 'ORDER',
+      category: 'MANUAL_EXIT',
+      message: '',
+      metadata: null,
+      createdAt: new Date(),
+    } as never);
+
+    const engine = new ExecutionEngine(mockBroker as IBrokerClient);
+    vi.spyOn(engine, 'finalizeClosedPosition').mockResolvedValue();
+
+    await engine.exitPositionSafely({
+      positionId: 'pos-cap',
+      purpose: 'MANUAL_EXIT',
+      reason: 'TEST_MIN_QTY',
+    });
+
+    // Must sell ONLY Math.min(100, 300) = 100, NEVER 300!
+    expect(placeOrder).toHaveBeenCalledWith(
+      expect.objectContaining({
+        side: 'S',
+        quantity: 100,
+      })
+    );
+  });
+
+  it('Check 8: late login at 09:35 IST NEVER uses 09:35 candle as openingReference; only official 09:15 candle qualifies', () => {
+    const strategy = new SensexSqueezeEverydayStrategy();
+    strategy.resetForNewSession('2026-12-16');
+
+    // 09:35 IST = 04:05 UTC
+    const lateBucket = Math.floor(Date.UTC(2026, 11, 16, 4, 5, 0) / 1000);
+    strategy.onCandleClose(
+      {
+        exchange: 'BSE',
+        token: '1',
+        symbol: 'SENSEX',
+        tradingDate: '2026-12-16',
+        bucketTime: lateBucket,
+        open: d('84900'),
+        high: d('84920'),
+        low: d('84880'),
+        close: d('84910'),
+        volume: 100,
+      },
+      getIstClock(new Date(lateBucket * 1000))
+    );
+    expect(strategy.getState().openingReference).toBeNull();
+
+    // Official 09:15 IST = 03:45 UTC (e.g. from TPSeries backfill)
+    const openBucket = Math.floor(Date.UTC(2026, 11, 16, 3, 45, 0) / 1000);
+    strategy.hydrateHistoricalCandles('2026-12-16', [
+      {
+        exchange: 'BSE',
+        token: '1',
+        symbol: 'SENSEX',
+        tradingDate: '2026-12-16',
+        bucketTime: openBucket,
+        open: d('84500'),
+        high: d('84540'),
+        low: d('84480'),
+        close: d('84520'),
+        volume: 500,
+      },
+    ]);
+    expect(strategy.getState().openingReference?.toFixed(2)).toBe('84500.00');
+  });
+});

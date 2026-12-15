@@ -234,6 +234,25 @@ export function createApiRouter(deps: ApiDependencies): Router {
   // Strategy Controls
   router.post('/controls/enable-entries', async (_req: Request, res: Response) => {
     try {
+      // Check 7: Refresh live Zebu margin before locking session & reject ₹0 morning BOD margin snapshot
+      if (zebuClient.isAuthenticated()) {
+        const testRes = await brokerSessionService.testSession();
+        if (d(testRes.available_margin).lte(0)) {
+          res.status(400).json({
+            error:
+              'Cannot lock session with ₹0.00 available margin. Wait for Zebu BOD margin sync or click Test on Zebu Account.',
+          });
+          return;
+        }
+        const session = await strategyEngine.ensureTodaySession();
+        if (d(session.startingCapital).lte(0)) {
+          await prisma.tradingSession.update({
+            where: { id: session.id },
+            data: { startingCapital: d(testRes.available_margin).toFixed(4) },
+          });
+        }
+      }
+
       const updated = await prisma.tradingConfig.upsert({
         where: { id: 1 },
         update: { entriesEnabled: true, sessionLocked: true },
@@ -242,7 +261,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
       strategyEngine.invalidateConfigCache();
       await executionLogger.strategy(
         'CONTROLS',
-        'Entries ENABLED. Session Trade Allocation Mode is now LOCKED.'
+        'Entries ENABLED. Session Trade Allocation Mode and % Cap are now LOCKED.'
       );
       broadcastState();
       res.json({ ok: true, entriesEnabled: updated.entriesEnabled, sessionLocked: updated.sessionLocked });

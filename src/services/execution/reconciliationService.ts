@@ -13,6 +13,7 @@ export interface ReconciliationSummary {
   positionsPromoted: number;
   positionsClosedByBrokerSl: number;
   slDeltaQtyCovered: number;
+  externalUnmatchedPositions: number;
 }
 
 /**
@@ -83,6 +84,7 @@ export class ReconciliationService {
         positionsPromoted: 0,
         positionsClosedByBrokerSl: 0,
         slDeltaQtyCovered: 0,
+        externalUnmatchedPositions: 0,
       };
     }
 
@@ -92,6 +94,7 @@ export class ReconciliationService {
       positionsPromoted: 0,
       positionsClosedByBrokerSl: 0,
       slDeltaQtyCovered: 0,
+      externalUnmatchedPositions: 0,
     };
 
     try {
@@ -305,6 +308,25 @@ export class ReconciliationService {
           if (remainingOpen === 0) {
             strategy.markDayCompleted?.('Day completed via EXCHANGE_SL_LMT_TRIGGERED');
           }
+        }
+      }
+
+      // 4. Flag unrelated external broker positions (that our strategy NEVER placed ENTRY orders for)
+      const trackedOpenKeys = new Set(
+        (await prisma.position.findMany({ where: { status: 'OPEN' } })).map(
+          (p) => `${p.exchange}|${p.tradingSymbol}`
+        )
+      );
+      for (const bp of positionBook) {
+        if (bp.netqty === 0) continue;
+        const key = `${bp.exch}|${bp.tsym}`;
+        if (!trackedOpenKeys.has(key) && !groupedByContract.has(key)) {
+          summary.externalUnmatchedPositions += 1;
+          strategy.setLifecycleState?.('RECONCILIATION_REQUIRED');
+          await executionLogger.warn(
+            'RECONCILIATION_REQUIRED',
+            `Unmatched external broker position detected: ${bp.exch}:${bp.tsym} netqty=${bp.netqty} (not opened by strategy).`
+          );
         }
       }
 

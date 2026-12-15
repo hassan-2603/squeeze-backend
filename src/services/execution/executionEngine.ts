@@ -85,6 +85,7 @@ export interface ExitExecutionResult {
 
 export class ExecutionEngine {
   private readonly slOffsetPoints: Decimal;
+  private exitAttemptCounter = 0;
   private onOrderUpdated?: () => void;
   private onPositionUpdated?: () => void;
 
@@ -247,12 +248,25 @@ export class ExecutionEngine {
       submittedOrderIdsByLeg.set(leg.token, orderIds);
     }
 
-    // Parallel OrderBook + TradeBook + PositionBook verification for low latency
-    const [orderBook, tradeBook, positionBook] = await Promise.all([
-      this.broker.getOrderBook().catch(() => []),
-      this.broker.getTradeBook().catch(() => []),
-      this.broker.getPositionBook().catch(() => []),
-    ]);
+    // Parallel OrderBook + TradeBook + PositionBook verification (up to 2 x 200ms fast poll for immediate fills)
+    let orderBook: Awaited<ReturnType<IBrokerClient['getOrderBook']>> = [];
+    let tradeBook: Awaited<ReturnType<IBrokerClient['getTradeBook']>> = [];
+    let positionBook: Awaited<ReturnType<IBrokerClient['getPositionBook']>> = [];
+
+    const allSubmittedIds = Array.from(submittedOrderIdsByLeg.values()).flat();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      [orderBook, tradeBook, positionBook] = await Promise.all([
+        this.broker.getOrderBook().catch(() => []),
+        this.broker.getTradeBook().catch(() => []),
+        this.broker.getPositionBook().catch(() => []),
+      ]);
+      const anyStillPending = allSubmittedIds.some((id) => {
+        const ob = orderBook.find((o) => o.norenordno === id);
+        return !ob || isBrokerOrderPending(ob.status);
+      });
+      if (!anyStillPending || attempt === 1) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
 
     const obMap = new Map(orderBook.map((o) => [o.norenordno, o]));
     const posMap = new Map(positionBook.map((p) => [`${p.exch}|${p.tsym}`, p]));
@@ -617,38 +631,35 @@ export class ExecutionEngine {
       }
     }
 
-    // Confirm 0 pending SELL/SL orders remain before sending any exit
+    // Confirm 0 pending SELL/SL orders remain before sending any exit (up to 3 fast checks)
     if (pendingSellOrders.length > 0) {
-      const verifyOrderBook = await this.broker.getOrderBook();
-      const stillPending = verifyOrderBook.filter(
-        (o) =>
-          o.exch === position.exchange &&
-          o.tsym === position.tradingSymbol &&
-          o.trantype === 'S' &&
-          isBrokerOrderPending(o.status)
-      );
-      if (stillPending.length > 0) {
-        // Attempt one final cancellation pass
-        for (const p of stillPending) {
-          await this.broker.cancelOrder(p.norenordno);
-        }
-        const finalCheck = await this.broker.getOrderBook();
-        const remainingPending = finalCheck.filter(
+      let remainingPending: typeof pendingSellOrders = [];
+      for (let check = 0; check < 3; check++) {
+        const verifyOrderBook = await this.broker.getOrderBook();
+        remainingPending = verifyOrderBook.filter(
           (o) =>
             o.exch === position.exchange &&
             o.tsym === position.tradingSymbol &&
             o.trantype === 'S' &&
             isBrokerOrderPending(o.status)
         );
-        if (remainingPending.length > 0) {
-          await prisma.position.update({
-            where: { id: position.id },
-            data: { status: 'OPEN' },
-          });
-          throw new Error(
-            `Aborting exit for ${position.tradingSymbol}: ${remainingPending.length} pending SELL/SL order(s) could not be cancelled.`
-          );
+        if (remainingPending.length === 0) break;
+        for (const p of remainingPending) {
+          await this.broker.cancelOrder(p.norenordno);
         }
+        if (check < 2) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+
+      if (remainingPending.length > 0) {
+        await prisma.position.update({
+          where: { id: position.id },
+          data: { status: 'OPEN' },
+        });
+        throw new Error(
+          `Aborting exit for ${position.tradingSymbol}: ${remainingPending.length} pending SELL/SL order(s) could not be cancelled.`
+        );
       }
     }
 
@@ -693,13 +704,16 @@ export class ExecutionEngine {
       };
     }
 
-    // STEP 4: Sell ONLY the exact remaining `brokerNetQty` in freeze-quantity slices
+    // STEP 4: Sell ONLY Math.min(localOpenQty, brokerNetQty) in freeze-quantity slices
+    // with monotonic retry counter so partial-exit retries always get fresh idempotency keys
+    const safeExitQty = Math.min(position.quantity, brokerNetQty);
+    this.exitAttemptCounter += 1;
     const exitSlices = sliceQuantityByFreezeLimit({
-      totalQuantity: brokerNetQty,
+      totalQuantity: safeExitQty,
       lotSize: position.lotSize,
       freezeQty: position.freezeQty,
       exchange: position.exchange,
-      baseIdempotencyKey: `EXIT:${position.id}:${params.purpose}:${Date.now()}`,
+      baseIdempotencyKey: `EXIT:${position.id}:${params.purpose}:a${this.exitAttemptCounter}:${Date.now()}`,
     });
 
     const productType = params.productType ?? 'M';
