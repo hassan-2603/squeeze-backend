@@ -1,12 +1,11 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
-import { env } from '../config/env.js';
 import { prisma } from '../db/prisma.js';
-import { encryptSecret } from '../utils/crypto.js';
 import { d } from '../utils/decimal.js';
-import { getIstClock, getIstDateString } from '../utils/clock.js';
+import { getIstClock } from '../utils/clock.js';
 import { ZebuMyntClient } from '../services/broker/zebuClient.js';
 import { ZebuMarketWsClient } from '../services/broker/zebuWsClient.js';
+import { BrokerSessionService } from '../services/broker/brokerSessionService.js';
 import {
   ALLOWED_STRIKE_COUNTS,
   buildStrikePattern,
@@ -27,6 +26,7 @@ import { executionLogger } from '../services/logging/executionLogger.js';
 export interface ApiDependencies {
   zebuClient: ZebuMyntClient;
   wsClient: ZebuMarketWsClient;
+  brokerSessionService: BrokerSessionService;
   executionEngine: ExecutionEngine;
   reconciliationService: ReconciliationService;
   strategyEngine: StrategyEngine;
@@ -56,18 +56,36 @@ const updateSettingsSchema = z.object({
   strategyConfirmations: z.record(z.unknown()).optional(),
 });
 
-const oauthConnectSchema = z.object({
-  clientId: z.string().trim().min(1, 'Client ID / User ID is required'),
-  oauthClientId: z.string().trim().optional(),
-  apiSecret: z.string().trim().min(1).optional(),
-  secretKey: z.string().trim().min(1).optional(),
-  appKey: z.string().trim().optional(),
-  code: z.string().trim().min(1, 'Authorization Code is required'),
+const brokerCredentialsSchema = z.object({
+  client_id: z.string().trim().min(1, 'User ID / Client ID is required'),
+  password: z.string().optional(),
+  totp_secret: z.string().optional(),
+  vendor_code: z.string().trim().min(1, 'Vendor Code is required'),
+  base_key: z.string().optional(),
+  imei: z.string().optional(),
+});
+
+const brokerConnectSchema = z.object({
+  client_id: z.string().trim().optional(),
+  password: z.string().optional(),
+  totp: z.string().optional(),
+  totp_secret: z.string().optional(),
+  vendor_code: z.string().trim().optional(),
+  base_key: z.string().optional(),
+  imei: z.string().optional(),
 });
 
 export function createApiRouter(deps: ApiDependencies): Router {
   const router = Router();
-  const { zebuClient, wsClient, executionEngine, reconciliationService, strategyEngine, broadcastState } = deps;
+  const {
+    zebuClient,
+    wsClient,
+    brokerSessionService,
+    executionEngine,
+    reconciliationService,
+    strategyEngine,
+    broadcastState,
+  } = deps;
 
   // Health check
   router.get('/health', (_req: Request, res: Response) => {
@@ -83,9 +101,9 @@ export function createApiRouter(deps: ApiDependencies): Router {
   router.get('/dashboard', async (_req: Request, res: Response) => {
     try {
       const clock = getIstClock();
-      const [config, brokerSession, todaySession, openPositions, candles, logs] = await Promise.all([
+      const [config, brokerAccount, todaySession, openPositions, candles, logs] = await Promise.all([
         strategyEngine.getOrCreateConfig(),
-        prisma.brokerSession.findFirst({ where: { isActive: true }, orderBy: { updatedAt: 'desc' } }),
+        brokerSessionService.getLatestAccount(),
         prisma.tradingSession.findUnique({ where: { tradingDate: clock.tradingDate } }),
         prisma.position.findMany({
           where: { status: { in: ['OPEN', 'CLOSING'] } },
@@ -150,8 +168,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
         tradingMode: config.tradingMode,
         entriesEnabled: config.entriesEnabled,
         sessionLocked: config.sessionLocked,
-        zebuStatus: brokerSession?.status ?? 'DISCONNECTED',
-        availableMargin: brokerSession ? d(brokerSession.availableMargin).toFixed(2) : '0.00',
+        zebuStatus: brokerAccount?.isConnected ? 'CONNECTED' : 'DISCONNECTED',
+        availableMargin: brokerAccount ? d(brokerAccount.availableMargin).toFixed(2) : '0.00',
         marketFeed: wsClient.getFeedHealth(),
         underlying: {
           exchange: config.underlyingExchange,
@@ -444,9 +462,9 @@ export function createApiRouter(deps: ApiDependencies): Router {
   // 6. SETTINGS + LIVE ALLOCATION PREVIEW
   router.get('/settings', async (_req: Request, res: Response) => {
     try {
-      const [config, brokerSession] = await Promise.all([
+      const [config, brokerAccount] = await Promise.all([
         strategyEngine.getOrCreateConfig(),
-        prisma.brokerSession.findFirst({ where: { isActive: true }, orderBy: { updatedAt: 'desc' } }),
+        brokerSessionService.getLatestAccount(),
       ]);
 
       res.json({
@@ -470,9 +488,9 @@ export function createApiRouter(deps: ApiDependencies): Router {
           strategyConfirmations: config.strategyConfirmations,
         },
         broker: {
-          status: brokerSession?.status ?? 'DISCONNECTED',
-          availableMargin: brokerSession ? d(brokerSession.availableMargin).toFixed(2) : '0.00',
-          lastMarginSyncAt: brokerSession?.lastMarginSyncAt?.toISOString() ?? null,
+          status: brokerAccount?.isConnected ? 'CONNECTED' : 'DISCONNECTED',
+          availableMargin: brokerAccount ? d(brokerAccount.availableMargin).toFixed(2) : '0.00',
+          lastMarginSyncAt: brokerAccount?.lastMarginSyncAt?.toISOString() ?? null,
         },
         allowedStrikeCounts: ALLOWED_STRIKE_COUNTS,
       });
@@ -669,224 +687,91 @@ export function createApiRouter(deps: ApiDependencies): Router {
   });
 
   // 7. ZEBU ACCOUNT (OAuth 2.0 + AES-256-GCM Encrypted Persistence)
-  router.get('/zebu/account', async (_req: Request, res: Response) => {
+  // 7. ZEBU MYNT QUICKAUTH + NORENWSTP BROKER ENDPOINTS (Zero OAuth)
+  router.get('/broker/status', async (_req: Request, res: Response) => {
     try {
-      const session = await prisma.brokerSession.findFirst({
-        where: { isActive: true },
-        orderBy: { updatedAt: 'desc' },
-      });
-
-      if (!session) {
-        res.json({
-          status: 'DISCONNECTED',
-          account: null,
-        });
-        return;
-      }
-
-      // Never expose encrypted or decrypted tokens/secrets in API responses
-      res.json({
-        status: session.status,
-        account: {
-          clientId: session.clientId,
-          accountId: session.accountId,
-          clientName: session.clientName,
-          exchanges: session.exchanges,
-          productTypes: session.productTypes,
-          cash: d(session.cash).toFixed(2),
-          payin: d(session.payin).toFixed(2),
-          brkcollamt: d(session.brkcollamt).toFixed(2),
-          marginused: d(session.marginused).toFixed(2),
-          availableMargin: d(session.availableMargin).toFixed(2),
-          lastVerifiedAt: session.lastVerifiedAt?.toISOString() ?? null,
-          lastMarginSyncAt: session.lastMarginSyncAt?.toISOString() ?? null,
-        },
-      });
+      const status = await brokerSessionService.getStatus();
+      res.json(status);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Account fetch failed' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to fetch broker status' });
     }
   });
 
-  // Zebu MYNT OAuth 2.0 Callback -> redirects to <FRONTEND_ORIGIN>/?zebu_code=<code>
-  router.get('/zebu/oauth/callback', (req: Request, res: Response) => {
-    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
-    const frontendOrigin = (
-      process.env.FRONTEND_ORIGIN ||
-      env.CORS_ORIGIN.split(',')[0]?.trim() ||
-      'http://localhost:5173'
-    ).replace(/\/+$/, '');
-
-    if (!code) {
-      res.redirect(`${frontendOrigin}/?zebu_error=missing_code`);
-      return;
-    }
-    res.redirect(`${frontendOrigin}/?zebu_code=${encodeURIComponent(code)}`);
-  });
-
-  const handleZebuOAuthConnect = async (req: Request, res: Response) => {
+  router.post('/broker/credentials', async (req: Request, res: Response) => {
     try {
-      const parsed = oauthConnectSchema.safeParse(req.body);
+      const parsed = brokerCredentialsSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({
-          error: parsed.error.issues.map((i) => i.message).join('; '),
-        });
+        res.status(400).json({ error: parsed.error.issues.map((i) => i.message).join('; ') });
         return;
       }
 
-      const clientId = parsed.data.clientId.toUpperCase();
-      const oauthClientId = (
-        parsed.data.oauthClientId ||
-        parsed.data.appKey ||
-        `${clientId}_U`
-      ).trim();
-      const apiSecret = (parsed.data.apiSecret || parsed.data.secretKey || '').trim();
-      const authCode = parsed.data.code.trim();
-
-      if (!apiSecret) {
-        res.status(400).json({ error: 'API Secret Key is required.' });
-        return;
-      }
-
-      const tokenRes = await zebuClient.exchangeOAuthCode({
-        code: authCode,
-        appKey: oauthClientId,
-        secretKey: apiSecret,
-        clientId,
+      await brokerSessionService.saveCredentials({
+        clientId: parsed.data.client_id,
+        password: parsed.data.password,
+        totpSecret: parsed.data.totp_secret,
+        vendorCode: parsed.data.vendor_code,
+        baseKey: parsed.data.base_key,
+        imei: parsed.data.imei,
       });
 
-      const creds = {
-        clientId: tokenRes.clientId || clientId,
-        accountId: tokenRes.accountId || clientId,
-        accessToken: tokenRes.accessToken,
-      };
-      zebuClient.setCredentials(creds);
-
-      const [userDetails, limits] = await Promise.all([
-        zebuClient.getUserDetails(),
-        zebuClient.getLimits(),
-      ]);
-
-      await prisma.brokerSession.updateMany({
-        where: { isActive: true },
-        data: { isActive: false },
-      });
-
-      const saved = await prisma.brokerSession.upsert({
-        where: { clientId: userDetails.uid },
-        update: {
-          accountId: userDetails.actid,
-          clientName: userDetails.uname ?? tokenRes.clientName,
-          encryptedAccessToken: encryptSecret(tokenRes.accessToken),
-          encryptedRefreshToken: tokenRes.refreshToken ? encryptSecret(tokenRes.refreshToken) : null,
-          encryptedAppKey: encryptSecret(oauthClientId),
-          encryptedSecretKey: encryptSecret(apiSecret),
-          exchanges: userDetails.exarr,
-          productTypes: userDetails.prarr.map((p) => p.s_prdt_ali || p.prd || '').filter(Boolean),
-          status: 'CONNECTED',
-          cash: limits.cash.toFixed(4),
-          payin: limits.payin.toFixed(4),
-          brkcollamt: limits.brkcollamt.toFixed(4),
-          marginused: limits.marginused.toFixed(4),
-          availableMargin: limits.availableMargin.toFixed(4),
-          lastVerifiedAt: new Date(),
-          lastMarginSyncAt: new Date(),
-          isActive: true,
-        },
-        create: {
-          clientId: userDetails.uid,
-          accountId: userDetails.actid,
-          clientName: userDetails.uname ?? tokenRes.clientName,
-          encryptedAccessToken: encryptSecret(tokenRes.accessToken),
-          encryptedRefreshToken: tokenRes.refreshToken ? encryptSecret(tokenRes.refreshToken) : null,
-          encryptedAppKey: encryptSecret(oauthClientId),
-          encryptedSecretKey: encryptSecret(apiSecret),
-          exchanges: userDetails.exarr,
-          productTypes: userDetails.prarr.map((p) => p.s_prdt_ali || p.prd || '').filter(Boolean),
-          status: 'CONNECTED',
-          cash: limits.cash.toFixed(4),
-          payin: limits.payin.toFixed(4),
-          brkcollamt: limits.brkcollamt.toFixed(4),
-          marginused: limits.marginused.toFixed(4),
-          availableMargin: limits.availableMargin.toFixed(4),
-          lastVerifiedAt: new Date(),
-          lastMarginSyncAt: new Date(),
-          isActive: true,
-        },
-      });
-
-      wsClient.connect(creds);
-      await reconciliationService.reconcileNow();
-
-      await executionLogger.info(
-        'ZEBU_AUTH',
-        `Zebu MYNT connected (${saved.clientId}). Available margin: ₹${limits.availableMargin.toFixed(2)}`
-      );
-      broadcastState();
-
-      res.json({
-        ok: true,
-        status: saved.status,
-        clientId: saved.clientId,
-        accountId: saved.accountId,
-        availableMargin: limits.availableMargin.toFixed(2),
-      });
+      const status = await brokerSessionService.getStatus();
+      res.json({ ok: true, status });
     } catch (err) {
-      zebuClient.setCredentials(null);
-      res.status(400).json({ error: err instanceof Error ? err.message : 'OAuth connection failed' });
-    }
-  };
-
-  router.post('/zebu/connect-oauth', handleZebuOAuthConnect);
-  router.post('/zebu/oauth/connect', handleZebuOAuthConnect);
-
-  router.post('/zebu/refresh-margin', async (_req: Request, res: Response) => {
-    try {
-      if (!zebuClient.isAuthenticated()) {
-        res.status(400).json({ error: 'Zebu MYNT is not connected.' });
-        return;
-      }
-      const limits = await zebuClient.getLimits();
-      const active = await prisma.brokerSession.findFirst({ where: { isActive: true } });
-      if (active) {
-        await prisma.brokerSession.update({
-          where: { id: active.id },
-          data: {
-            cash: limits.cash.toFixed(4),
-            payin: limits.payin.toFixed(4),
-            brkcollamt: limits.brkcollamt.toFixed(4),
-            marginused: limits.marginused.toFixed(4),
-            availableMargin: limits.availableMargin.toFixed(4),
-            lastMarginSyncAt: new Date(),
-          },
-        });
-      }
-      broadcastState();
-      res.json({
-        ok: true,
-        availableMargin: limits.availableMargin.toFixed(2),
-        cash: limits.cash.toFixed(2),
-        payin: limits.payin.toFixed(2),
-        brkcollamt: limits.brkcollamt.toFixed(2),
-        marginused: limits.marginused.toFixed(2),
-      });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Margin refresh failed' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save credentials' });
     }
   });
 
-  router.post('/zebu/disconnect', async (_req: Request, res: Response) => {
+  router.post('/broker/connect', async (req: Request, res: Response) => {
     try {
-      wsClient.disconnect();
-      zebuClient.setCredentials(null);
-      await prisma.brokerSession.updateMany({
-        where: { isActive: true },
-        data: { status: 'DISCONNECTED' },
+      const parsed = brokerConnectSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues.map((i) => i.message).join('; ') });
+        return;
+      }
+
+      const status = await brokerSessionService.connect({
+        clientId: parsed.data.client_id,
+        password: parsed.data.password,
+        totpOrSecret: parsed.data.totp || parsed.data.totp_secret,
+        vendorCode: parsed.data.vendor_code,
+        baseKey: parsed.data.base_key,
+        imei: parsed.data.imei,
       });
-      await executionLogger.warn('ZEBU_AUTH', 'Zebu MYNT session disconnected by operator.');
+
+      await reconciliationService.reconcileNow().catch(() => null);
       broadcastState();
-      res.json({ ok: true });
+      res.json({ ok: true, ...status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'QuickAuth connection failed' });
+    }
+  });
+
+  router.post('/broker/disconnect', async (_req: Request, res: Response) => {
+    try {
+      const status = await brokerSessionService.disconnect();
+      broadcastState();
+      res.json({ ok: true, ...status });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Disconnect failed' });
+    }
+  });
+
+  router.post('/broker/test', async (_req: Request, res: Response) => {
+    try {
+      const result = await brokerSessionService.testSession();
+      broadcastState();
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Session test failed' });
+    }
+  });
+
+  router.get('/broker/live-state', async (_req: Request, res: Response) => {
+    try {
+      const liveState = await brokerSessionService.getLiveState();
+      res.json(liveState);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Live state fetch failed' });
     }
   });
 

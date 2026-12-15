@@ -84,28 +84,35 @@ enum LogLevel {
   STRATEGY
 }
 
-model BrokerSession {
-  id                    String                 @id @default(cuid())
-  clientId              String                 @unique
-  accountId             String
-  clientName            String?
-  encryptedAccessToken  String
-  encryptedRefreshToken String?
-  encryptedAppKey       String?
-  encryptedSecretKey    String?
-  exchanges             String[]               @default([])
-  productTypes          String[]               @default([])
-  status                BrokerConnectionStatus @default(DISCONNECTED)
-  availableMargin       Decimal                @default(0) @db.Decimal(18, 4)
-  cash                  Decimal                @default(0) @db.Decimal(18, 4)
-  payin                 Decimal                @default(0) @db.Decimal(18, 4)
-  brkcollamt            Decimal                @default(0) @db.Decimal(18, 4)
-  marginused            Decimal                @default(0) @db.Decimal(18, 4)
-  lastMarginSyncAt      DateTime?
-  lastVerifiedAt        DateTime?
-  isActive              Boolean                @default(true)
-  createdAt             DateTime               @default(now())
-  updatedAt             DateTime               @updatedAt
+model BrokerAccount {
+  id                     String                 @id @default(cuid())
+  brokerName             String                 @default("Zebu MYNT")
+  clientId               String                 @unique
+  accountId              String
+  clientName             String?
+  vendorCode             String
+  imei                   String                 @default("abc1234")
+  maskedBaseKey          String                 @default("")
+  encryptedPassword      String?
+  encryptedApiSecret     String?
+  encryptedTotpSecret    String?
+  encryptedSessionBundle String?
+  exchanges              String[]               @default([])
+  productTypes           String[]               @default([])
+  status                 BrokerConnectionStatus @default(DISCONNECTED)
+  isConnected            Boolean                @default(false)
+  lastLoginAt            DateTime?
+  expiresAt              DateTime?
+  availableMargin        Decimal                @default(0) @db.Decimal(18, 4)
+  cash                   Decimal                @default(0) @db.Decimal(18, 4)
+  payin                  Decimal                @default(0) @db.Decimal(18, 4)
+  brkcollamt             Decimal                @default(0) @db.Decimal(18, 4)
+  marginused             Decimal                @default(0) @db.Decimal(18, 4)
+  lastMarginSyncAt       DateTime?
+  createdAt              DateTime               @default(now())
+  updatedAt              DateTime               @updatedAt
+
+  @@map("broker_accounts")
 }
 
 model TradingConfig {

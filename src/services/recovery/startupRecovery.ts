@@ -1,9 +1,10 @@
 import { prisma } from '../../db/prisma.js';
-import { decryptSecret } from '../../utils/crypto.js';
+import { maskSecret } from '../../utils/crypto.js';
 import { d } from '../../utils/decimal.js';
 import { getIstDateString } from '../../utils/clock.js';
 import { ZebuMyntClient } from '../broker/zebuClient.js';
 import { ZebuMarketWsClient } from '../broker/zebuWsClient.js';
+import { BrokerSessionService } from '../broker/brokerSessionService.js';
 import { ReconciliationService } from '../execution/reconciliationService.js';
 import { StrategyEngine } from '../strategy/strategyEngine.js';
 import { SensexSqueezeEverydayStrategy } from '../strategy/sensexSqueezeEverydayStrategy.js';
@@ -12,19 +13,21 @@ import { executionLogger } from '../logging/executionLogger.js';
 /**
  * Restart & Disconnect Recovery:
  * On backend startup, automatically:
- *   1. Restores the active Zebu MYNT session from PostgreSQL (AES-256-GCM decrypted).
- *   2. Verifies session & refreshes live available margin.
- *   3. Reconnects Zebu Market WebSocket & subscribes underlying index + all open option legs.
+ *   1. Restores today's persisted 1-min candles & frozen squeeze range into SensexSqueezeEverydayStrategy.
+ *   2. Loads the most recently updated connected `broker_accounts` row (`ORDER BY updated_at DESC, id DESC LIMIT 1`).
+ *   3. Decrypts the Fernet session bundle if `now_utc < expires_at`, restores active session WITHOUT re-calling QuickAuth,
+ *      reconnects `NorenWSTP`, and re-subscribes active instruments & open option legs.
  *   4. Reconciles Zebu OrderBook/TradeBook/PositionBook against PostgreSQL.
  *   5. Resumes the authoritative Asia/Kolkata server-clock loop and 5-second reconciliation loop.
  */
 export async function runStartupRecovery(deps: {
   zebuClient: ZebuMyntClient;
   wsClient: ZebuMarketWsClient;
+  brokerSessionService: BrokerSessionService;
   reconciliationService: ReconciliationService;
   strategyEngine: StrategyEngine;
 }): Promise<void> {
-  const { zebuClient, wsClient, reconciliationService, strategyEngine } = deps;
+  const { zebuClient, wsClient, brokerSessionService, reconciliationService, strategyEngine } = deps;
 
   const config = await strategyEngine.getOrCreateConfig();
   wsClient.setTrackedIndex(
@@ -107,79 +110,51 @@ export async function runStartupRecovery(deps: {
   strategyEngine.startServerLoop();
   reconciliationService.startLoop();
 
-  const activeSession = await prisma.brokerSession.findFirst({
-    where: { isActive: true },
-    orderBy: { updatedAt: 'desc' },
-  });
-
-  if (!activeSession) {
+  // Auto-restore active Fernet-encrypted QuickAuth session if now_utc < expires_at
+  const active = await brokerSessionService.getActiveSession();
+  if (!active) {
     await executionLogger.info(
       'RECOVERY',
-      'Backend started. No active Zebu MYNT session stored yet — awaiting OAuth sign-in.'
+      'Backend started. No active unexpired Zebu MYNT QuickAuth session — awaiting login.'
     );
     return;
   }
 
   try {
-    const accessToken = decryptSecret(activeSession.encryptedAccessToken);
-    const creds = {
-      clientId: activeSession.clientId,
-      accountId: activeSession.accountId,
-      accessToken,
-    };
+    zebuClient.setSession(active.bundle);
+    wsClient.connect(active.bundle);
 
-    zebuClient.setCredentials(creds);
-
-    // Verify token & fetch live margin
-    const [userDetails, limits] = await Promise.all([
-      zebuClient.getUserDetails(),
-      zebuClient.getLimits(),
-    ]);
-
-    await prisma.brokerSession.update({
-      where: { id: activeSession.id },
-      data: {
-        status: 'CONNECTED',
-        clientName: userDetails.uname ?? activeSession.clientName,
-        exchanges: userDetails.exarr.length > 0 ? userDetails.exarr : activeSession.exchanges,
-        productTypes:
-          userDetails.prarr.length > 0
-            ? userDetails.prarr.map((p) => p.s_prdt_ali || p.prd || '').filter(Boolean)
-            : activeSession.productTypes,
-        cash: limits.cash.toFixed(4),
-        payin: limits.payin.toFixed(4),
-        brkcollamt: limits.brkcollamt.toFixed(4),
-        marginused: limits.marginused.toFixed(4),
-        availableMargin: limits.availableMargin.toFixed(4),
-        lastVerifiedAt: new Date(),
-        lastMarginSyncAt: new Date(),
-      },
-    });
-
-    // Reconnect market data WebSocket
-    wsClient.connect(creds);
-
-    // Subscribe all open option legs
+    // Re-subscribe all open option legs
     const openPositions = await prisma.position.findMany({ where: { status: 'OPEN' } });
     if (openPositions.length > 0) {
       wsClient.subscribe(openPositions.map((p) => ({ exchange: p.exchange, token: p.token })));
     }
 
-    // Immediate startup broker reconciliation
+    // Refresh live margin & reconcile broker books
+    const limits = await zebuClient.getLimits().catch(() => null);
+    if (limits) {
+      await prisma.brokerAccount.update({
+        where: { id: active.account.id },
+        data: {
+          cash: limits.cash.toFixed(4),
+          payin: limits.payin.toFixed(4),
+          brkcollamt: limits.brkcollamt.toFixed(4),
+          marginused: limits.marginused.toFixed(4),
+          availableMargin: limits.availableMargin.toFixed(4),
+          lastMarginSyncAt: new Date(),
+        },
+      });
+    }
+
     const recon = await reconciliationService.reconcileNow();
     await executionLogger.info(
       'RECOVERY',
-      `Restored Zebu MYNT session (${activeSession.clientId}), live margin ₹${limits.availableMargin.toFixed(2)}, reconciled ${recon.ordersSynced} order(s) and ${openPositions.length} open leg(s).`
+      `Auto-restored Zebu MYNT session (${maskSecret(active.account.clientId)}), reconnected NorenWSTP, reconciled ${recon.ordersSynced} order(s) and ${openPositions.length} open leg(s).`
     );
   } catch (err) {
-    zebuClient.setCredentials(null);
-    await prisma.brokerSession.update({
-      where: { id: activeSession.id },
-      data: { status: 'AUTHENTICATION_REQUIRED' },
-    });
     await executionLogger.warn(
       'RECOVERY',
-      `Stored Zebu MYNT session (${activeSession.clientId}) requires re-authentication: ${err instanceof Error ? err.message : String(err)}`
+      `Session auto-restore encountered error: ${err instanceof Error ? err.message : String(err)}`
     );
   }
 }

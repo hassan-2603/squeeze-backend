@@ -3,24 +3,39 @@ import WebSocket from 'ws';
 import { env } from '../../config/env.js';
 import { d } from '../../utils/decimal.js';
 import { getIstDateString } from '../../utils/clock.js';
-import { CandleBar, MarketTick, ZebuCredentials } from './types.js';
+import { CandleBar, MarketTick, ZebuSessionBundle } from './types.js';
 
 export type FeedHealth = 'LIVE' | 'STALE';
 
+const PING_INTERVAL_MS = 20_000;
+const PING_TIMEOUT_MS = 10_000;
+const HEARTBEAT_INACTIVITY_MS = 15_000;
+const MAX_TOKENS_PER_CHUNK = 50;
+const CHUNK_SPACING_MS = 50;
+
 /**
- * Zebu MYNT Market Data WebSocket Client (`wss://go.mynt.in/NorenWSAPI/`).
- * Maintains live tick subscriptions, auto-reconnect, LIVE/STALE feed health,
- * and real-time 1-minute candle aggregation for the active underlying index.
+ * Zebu MYNT NorenWSTP Live WebSocket Client (`wss://go.mynt.in/NorenWSTP/`).
+ *
+ * - Sends exact handshake: {"t":"c","uid":"<uid>","actid":"<actid>","susertoken":"<susertoken>","source":"API"}
+ * - Explicitly waits for {"t":"ck","s":"OK"} before marking wsConnected = true.
+ * - Subscribes to order updates ({"t":"o","actid":"<actid>"}) and market tokens in chunks of max 50 with 50ms spacing.
+ * - Ping every 20s (10s timeout), heartbeat {"t":"h"} every 15s of inactivity,
+ *   and exponential backoff auto-reconnect (1s -> 2s -> ... -> 30s).
  */
 export class ZebuMarketWsClient extends EventEmitter {
   private ws: WebSocket | null = null;
-  private credentials: ZebuCredentials | null = null;
+  private session: ZebuSessionBundle | null = null;
   private subscribedKeys = new Set<string>(); // "EXCH|TOKEN"
   private latestTicks = new Map<string, MarketTick>();
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private pingTimer: NodeJS.Timeout | null = null;
+  private pongTimeoutTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private reconnectDelayMs = 1_000;
+
   private connected = false;
   private authenticated = false;
+  private lastActivityMs = 0;
   private lastTickAtMs = 0;
   private intentionalClose = false;
 
@@ -39,8 +54,8 @@ export class ZebuMarketWsClient extends EventEmitter {
     this.subscribe([{ exchange, token }]);
   }
 
-  connect(credentials: ZebuCredentials): void {
-    this.credentials = credentials;
+  connect(bundle: ZebuSessionBundle): void {
+    this.session = { ...bundle };
     this.intentionalClose = false;
     this.cleanupSocket();
 
@@ -49,19 +64,32 @@ export class ZebuMarketWsClient extends EventEmitter {
 
     ws.on('open', () => {
       this.connected = true;
-      const authPayload = {
+      this.authenticated = false;
+      this.lastActivityMs = Date.now();
+      this.reconnectDelayMs = 1_000;
+
+      const handshake = {
         t: 'c',
-        uid: credentials.clientId,
-        actid: credentials.accountId,
-        susertoken: credentials.accessToken,
+        uid: bundle.uid,
+        actid: bundle.actid,
+        susertoken: bundle.susertoken,
         source: 'API',
       };
-      ws.send(JSON.stringify(authPayload));
-      this.startHeartbeat();
+      ws.send(JSON.stringify(handshake));
+      this.startKeepAlive();
       this.emit('status', { connected: true, authenticated: false });
     });
 
+    ws.on('pong', () => {
+      this.lastActivityMs = Date.now();
+      if (this.pongTimeoutTimer) {
+        clearTimeout(this.pongTimeoutTimer);
+        this.pongTimeoutTimer = null;
+      }
+    });
+
     ws.on('message', (rawData) => {
+      this.lastActivityMs = Date.now();
       try {
         const msg = JSON.parse(rawData.toString()) as Record<string, unknown>;
         this.handleMessage(msg);
@@ -73,9 +101,9 @@ export class ZebuMarketWsClient extends EventEmitter {
     ws.on('close', () => {
       this.connected = false;
       this.authenticated = false;
-      this.stopHeartbeat();
+      this.stopKeepAlive();
       this.emit('status', { connected: false, authenticated: false });
-      if (!this.intentionalClose && this.credentials) {
+      if (!this.intentionalClose && this.session) {
         this.scheduleReconnect();
       }
     });
@@ -87,7 +115,7 @@ export class ZebuMarketWsClient extends EventEmitter {
 
   disconnect(): void {
     this.intentionalClose = true;
-    this.credentials = null;
+    this.session = null;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -95,6 +123,7 @@ export class ZebuMarketWsClient extends EventEmitter {
     this.cleanupSocket();
     this.connected = false;
     this.authenticated = false;
+    this.emit('status', { connected: false, authenticated: false });
   }
 
   subscribe(instruments: Array<{ exchange: string; token: string }>): void {
@@ -107,7 +136,7 @@ export class ZebuMarketWsClient extends EventEmitter {
       }
     }
     if (newKeys.length > 0 && this.authenticated && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ t: 't', k: newKeys.join('#') }));
+      void this.sendChunkedSubscriptions(newKeys);
     }
   }
 
@@ -142,9 +171,6 @@ export class ZebuMarketWsClient extends EventEmitter {
     return this.activeCandle;
   }
 
-  /**
-   * Public ingestion entry point (also useful for deterministic testing or quote fallback).
-   */
   ingestTick(tick: MarketTick): void {
     const key = `${tick.exchange}|${tick.token}`;
     this.latestTicks.set(key, tick);
@@ -158,19 +184,30 @@ export class ZebuMarketWsClient extends EventEmitter {
 
   private handleMessage(msg: Record<string, unknown>): void {
     const type = String(msg.t ?? '');
+
     if (type === 'ck') {
       if (String(msg.s ?? '') === 'OK') {
         this.authenticated = true;
         this.emit('status', { connected: true, authenticated: true });
-        if (this.subscribedKeys.size > 0 && this.ws?.readyState === WebSocket.OPEN) {
-          this.ws.send(
-            JSON.stringify({ t: 't', k: Array.from(this.subscribedKeys).join('#') })
-          );
+
+        // Subscribe to live order updates for account
+        if (this.session?.actid && this.ws?.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ t: 'o', actid: this.session.actid }));
+        }
+
+        // Subscribe to all tracked market tokens in chunks of max 50 with 50ms spacing
+        if (this.subscribedKeys.size > 0) {
+          void this.sendChunkedSubscriptions(Array.from(this.subscribedKeys));
         }
       } else {
         this.authenticated = false;
-        this.emit('error_log', `Zebu WS auth rejected: ${JSON.stringify(msg)}`);
+        this.emit('error_log', `NorenWSTP handshake rejected: ${JSON.stringify(msg)}`);
       }
+      return;
+    }
+
+    if (type === 'om') {
+      this.emit('order_update', msg);
       return;
     }
 
@@ -183,6 +220,17 @@ export class ZebuMarketWsClient extends EventEmitter {
         timestampMs: Date.now(),
       };
       this.ingestTick(tick);
+    }
+  }
+
+  private async sendChunkedSubscriptions(keys: string[]): Promise<void> {
+    for (let i = 0; i < keys.length; i += MAX_TOKENS_PER_CHUNK) {
+      if (!this.authenticated || this.ws?.readyState !== WebSocket.OPEN) return;
+      const chunk = keys.slice(i, i + MAX_TOKENS_PER_CHUNK);
+      this.ws.send(JSON.stringify({ t: 't', k: chunk.join('#') }));
+      if (i + MAX_TOKENS_PER_CHUNK < keys.length) {
+        await new Promise((r) => setTimeout(r, CHUNK_SPACING_MS));
+      }
     }
   }
 
@@ -234,16 +282,41 @@ export class ZebuMarketWsClient extends EventEmitter {
     this.emit('candle_update', this.activeCandle);
   }
 
-  private startHeartbeat(): void {
-    this.stopHeartbeat();
-    this.heartbeatTimer = setInterval(() => {
+  private startKeepAlive(): void {
+    this.stopKeepAlive();
+
+    // WebSocket ping every 20s with 10s pong timeout
+    this.pingTimer = setInterval(() => {
       if (this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ t: 'h' }));
+        this.ws.ping();
+        this.pongTimeoutTimer = setTimeout(() => {
+          this.ws?.terminate();
+        }, PING_TIMEOUT_MS);
       }
-    }, 25_000);
+    }, PING_INTERVAL_MS);
+
+    // Send NorenWSTP heartbeat {"t":"h"} every 15s of inactivity
+    this.heartbeatTimer = setInterval(() => {
+      if (
+        this.authenticated &&
+        this.ws?.readyState === WebSocket.OPEN &&
+        Date.now() - this.lastActivityMs >= HEARTBEAT_INACTIVITY_MS
+      ) {
+        this.ws.send(JSON.stringify({ t: 'h' }));
+        this.lastActivityMs = Date.now();
+      }
+    }, 5_000);
   }
 
-  private stopHeartbeat(): void {
+  private stopKeepAlive(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.pongTimeoutTimer) {
+      clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = null;
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -252,16 +325,18 @@ export class ZebuMarketWsClient extends EventEmitter {
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer) return;
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(30_000, this.reconnectDelayMs * 2);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.credentials && !this.intentionalClose) {
-        this.connect(this.credentials);
+      if (this.session && !this.intentionalClose) {
+        this.connect(this.session);
       }
-    }, 3_000);
+    }, delay);
   }
 
   private cleanupSocket(): void {
-    this.stopHeartbeat();
+    this.stopKeepAlive();
     if (this.ws) {
       try {
         this.ws.removeAllListeners();

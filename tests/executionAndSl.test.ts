@@ -1,6 +1,14 @@
+import crypto from 'node:crypto';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { d } from '../src/utils/decimal.js';
-import { encryptSecret, decryptSecret } from '../src/utils/crypto.js';
+import {
+  computeNextSixAmIstUtc,
+  decryptSecret,
+  encryptSecret,
+  generateFernetKey,
+  resolveTotp,
+} from '../src/utils/crypto.js';
+import { ZebuMyntClient } from '../src/services/broker/zebuClient.js';
 import { sliceQuantityByFreezeLimit } from '../src/services/execution/freezeSlicer.js';
 import {
   computeInitialSlPrices,
@@ -44,12 +52,42 @@ describe('Freeze-Quantity Slicing, Encryption, and MYNT SL-LMT Math', () => {
     expect(breakeven.triggerPrice.toFixed(2)).toBe('235.00');
   });
 
-  it('encrypts and decrypts Zebu secrets cleanly via AES-256-GCM', () => {
-    const key = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-    const raw = 'zebu_live_bearer_token_987654321';
-    const encrypted = encryptSecret(raw, key);
-    expect(encrypted).not.toContain(raw);
-    expect(decryptSecret(encrypted, key)).toBe(raw);
+  it('encrypts and decrypts Zebu secrets via Fernet, resolves TOTP, computes 06:00 IST expiry, and builds exact QuickAuth payload', () => {
+    const fernetKey = generateFernetKey();
+    const raw = JSON.stringify({ uid: '47000S24', actid: '47000S24', susertoken: 'tok_abc123' });
+    const encrypted = encryptSecret(raw, fernetKey);
+    expect(encrypted).not.toContain('tok_abc123');
+    expect(decryptSecret(encrypted, fernetKey)).toBe(raw);
+
+    // 6-digit TOTP passthrough + Base32 secret generation
+    expect(resolveTotp(' 123 456 ')).toBe('123456');
+    const generatedTotp = resolveTotp('JBSWY3DPEHPK3PXP', 1700000000000);
+    expect(generatedTotp).toMatch(/^\d{6}$/);
+
+    // 06:00 AM IST expiry logic
+    // 05:30 IST = 00:00 UTC -> expires same day 06:00 IST = 00:30 UTC
+    const before6am = computeNextSixAmIstUtc(new Date('2026-12-15T00:00:00.000Z'));
+    expect(before6am.toISOString()).toBe('2026-12-15T00:30:00.000Z');
+    // 09:15 IST = 03:45 UTC -> expires next day 06:00 IST = 2026-12-16T00:30:00.000Z
+    const after6am = computeNextSixAmIstUtc(new Date('2026-12-15T03:45:00.000Z'));
+    expect(after6am.toISOString()).toBe('2026-12-16T00:30:00.000Z');
+
+    // QuickAuth payload hashing: appkey MUST be sha256(uid|api_secret), NEVER vc|api_secret
+    const client = new ZebuMyntClient();
+    const payload = client.buildQuickAuthPayload({
+      clientId: '47000S24',
+      password: 'MyPassword123',
+      totpOrSecret: '654321',
+      vendorCode: '47000S24_U',
+      baseKey: 'secret_xyz',
+    });
+    expect(payload.uid).toBe('47000S24');
+    expect(payload.vc).toBe('47000S24_U');
+    expect(payload.factor2).toBe('654321');
+    expect(payload.imei).toBe('abc1234');
+    expect(payload.source).toBe('API');
+    expect(payload.pwd).toBe(crypto.createHash('sha256').update('MyPassword123').digest('hex'));
+    expect(payload.appkey).toBe(crypto.createHash('sha256').update('47000S24|secret_xyz').digest('hex'));
   });
 });
 

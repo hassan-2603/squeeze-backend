@@ -1,19 +1,28 @@
 import { Decimal } from 'decimal.js';
 
-export interface ZebuCredentials {
-  clientId: string;
-  accountId: string;
-  accessToken: string;
-}
-
-export interface ZebuUserDetails {
+export interface ZebuSessionBundle {
   uid: string;
   actid: string;
+  susertoken: string;
+}
+
+export interface ZebuQuickAuthParams {
+  clientId: string;
+  password: string;
+  totpOrSecret: string;
+  vendorCode: string;
+  baseKey: string;
+  imei?: string;
+}
+
+export interface ZebuQuickAuthResult {
+  uid: string;
+  actid: string;
+  susertoken: string;
   uname?: string;
   exarr: string[];
-  prarr: Array<{ prd?: string; s_prdt_ali?: string }>;
-  stat: string;
-  emsg?: string;
+  prarr: string[];
+  raw: Record<string, unknown>;
 }
 
 export interface ZebuLimitsSnapshot {

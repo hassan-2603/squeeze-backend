@@ -5,6 +5,7 @@ import { env } from './config/env.js';
 import { getIstClock } from './utils/clock.js';
 import { zebuClient } from './services/broker/zebuClient.js';
 import { zebuWsClient } from './services/broker/zebuWsClient.js';
+import { BrokerSessionService } from './services/broker/brokerSessionService.js';
 import { ExecutionEngine } from './services/execution/executionEngine.js';
 import { ReconciliationService } from './services/execution/reconciliationService.js';
 import { StrategyEngine } from './services/strategy/strategyEngine.js';
@@ -32,6 +33,8 @@ app.use(express.json({ limit: '1mb' }));
 
 const server = http.createServer(app);
 realtimeWsHub.attach(server);
+
+const brokerSessionService = new BrokerSessionService(zebuClient, zebuWsClient);
 
 const executionEngine = new ExecutionEngine(zebuClient, {
   onOrderUpdated: () => realtimeWsHub.broadcast({ type: 'ORDERS_UPDATE', payload: { ts: Date.now() } }),
@@ -128,6 +131,7 @@ setInterval(() => {
 const apiRouter = createApiRouter({
   zebuClient,
   wsClient: zebuWsClient,
+  brokerSessionService,
   executionEngine,
   reconciliationService,
   strategyEngine,
@@ -142,6 +146,7 @@ server.listen(env.PORT, () => {
   void runStartupRecovery({
     zebuClient,
     wsClient: zebuWsClient,
+    brokerSessionService,
     reconciliationService,
     strategyEngine,
   }).catch((err) => {

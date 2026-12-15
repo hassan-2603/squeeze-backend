@@ -1,20 +1,22 @@
 import crypto from 'node:crypto';
 import { env } from '../../config/env.js';
+import { resolveTotp } from '../../utils/crypto.js';
 import { d } from '../../utils/decimal.js';
 import { GlobalOrderRateLimiter, globalOrderRateLimiter } from '../execution/rateLimiter.js';
 import {
   IBrokerClient,
-  ZebuCredentials,
   ZebuLimitsSnapshot,
   ZebuModifyOrderRequest,
   ZebuOrderBookEntry,
   ZebuOrderResponse,
   ZebuPlaceOrderRequest,
   ZebuPositionBookEntry,
+  ZebuQuickAuthParams,
+  ZebuQuickAuthResult,
   ZebuQuote,
   ZebuSecurityInfo,
+  ZebuSessionBundle,
   ZebuTradeBookEntry,
-  ZebuUserDetails,
 } from './types.js';
 
 export const DEFAULT_FREEZE_QTY: Record<string, number> = {
@@ -23,114 +25,165 @@ export const DEFAULT_FREEZE_QTY: Record<string, number> = {
   MCX: 100,
 };
 
-export interface ZebuOAuthExchangeParams {
-  code: string;
-  appKey: string;
-  secretKey: string;
-  clientId?: string;
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-export interface ZebuOAuthTokenResult {
-  accessToken: string;
-  refreshToken?: string;
-  clientId: string;
-  accountId: string;
-  clientName?: string;
-}
-
+/**
+ * Zebu MYNT QuickAuth + NorenWClientTP REST Client.
+ *
+ * - REST Base URL: https://go.mynt.in/NorenWClientTP
+ * - Content-Type: application/x-www-form-urlencoded
+ * - Raw UTF-8 body (DO NOT URL-encode JSON):
+ *     QuickAuth: jData=<compact JSON>
+ *     Authenticated calls: jData=<compact JSON>&jKey=<susertoken>
+ * - Always parses resp.json() BEFORE throwing on HTTP >= 400 so NorenOMS `emsg` is surfaced.
+ */
 export class ZebuMyntClient implements IBrokerClient {
-  private credentials: ZebuCredentials | null = null;
+  private session: ZebuSessionBundle | null = null;
   private readonly apiBaseUrl: string;
-  private readonly oauthTokenUrl: string;
   private readonly rateLimiter: GlobalOrderRateLimiter;
 
   constructor(options?: {
     apiBaseUrl?: string;
-    oauthTokenUrl?: string;
     rateLimiter?: GlobalOrderRateLimiter;
   }) {
     this.apiBaseUrl = (options?.apiBaseUrl ?? env.ZEBU_API_BASE_URL).replace(/\/$/, '');
-    this.oauthTokenUrl = options?.oauthTokenUrl ?? env.ZEBU_OAUTH_TOKEN_URL;
     this.rateLimiter = options?.rateLimiter ?? globalOrderRateLimiter;
   }
 
-  setCredentials(creds: ZebuCredentials | null): void {
-    this.credentials = creds;
+  setSession(bundle: ZebuSessionBundle | null): void {
+    this.session = bundle ? { ...bundle } : null;
   }
 
-  getCredentials(): ZebuCredentials | null {
-    return this.credentials ? { ...this.credentials } : null;
+  getSession(): ZebuSessionBundle | null {
+    return this.session ? { ...this.session } : null;
   }
 
   isAuthenticated(): boolean {
-    return Boolean(this.credentials?.accessToken && this.credentials?.clientId);
+    return Boolean(this.session?.susertoken && this.session?.uid);
   }
 
   /**
-   * Zebu MYNT OAuth 2.0 Token Exchange via GenAcsTok.
-   * checksum = sha256(appKey + secretKey + code)
+   * Builds the exact QuickAuth payload:
+   *   pwd = sha256(password)
+   *   factor2 = resolveTotp(totpOrSecret)
+   *   appkey = sha256(`${uid}|${apiSecret}`)  (ALWAYS uid|api_secret, NEVER vc|api_secret)
    */
-  async exchangeOAuthCode(params: ZebuOAuthExchangeParams): Promise<ZebuOAuthTokenResult> {
-    const checksum = crypto
-      .createHash('sha256')
-      .update(`${params.appKey}${params.secretKey}${params.code}`)
-      .digest('hex');
-
-    const jData = JSON.stringify({
-      code: params.code,
-      checksum,
-      uid: params.clientId ?? '',
-    });
-
-    const response = await fetch(this.oauthTokenUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: `jData=${encodeURIComponent(jData)}`,
-    });
-
-    const data = (await response.json()) as Record<string, unknown>;
-    if (!response.ok || data.stat === 'Not_Ok' || !data.access_token) {
-      throw new Error(
-        String(data.emsg ?? `Zebu MYNT GenAcsTok failed with HTTP ${response.status}`)
-      );
-    }
-
-    const accessToken = String(data.access_token);
-    const clientId = String(data.USERID ?? data.uid ?? params.clientId ?? '');
-    const accountId = String(data.actid ?? clientId);
+  buildQuickAuthPayload(params: ZebuQuickAuthParams): Record<string, string> {
+    const uid = params.clientId.trim();
+    const vc = params.vendorCode.trim();
+    const apiSecret = params.baseKey.trim();
+    const imei = (params.imei || 'abc1234').trim() || 'abc1234';
 
     return {
-      accessToken,
-      refreshToken: data.refresh_token ? String(data.refresh_token) : undefined,
-      clientId,
-      accountId,
-      clientName: data.uname ? String(data.uname) : undefined,
+      apkversion: '1.0.0',
+      uid,
+      pwd: sha256Hex(params.password),
+      factor2: resolveTotp(params.totpOrSecret),
+      vc,
+      appkey: sha256Hex(`${uid}|${apiSecret}`),
+      imei,
+      source: 'API',
     };
   }
 
-  private async postNoren<T>(endpoint: string, payload: Record<string, unknown>): Promise<T> {
-    if (!this.credentials?.accessToken) {
-      throw new Error('Zebu MYNT session is not authenticated.');
+  /**
+   * POST /QuickAuth with raw body: jData=<compact JSON>
+   */
+  async quickAuth(params: ZebuQuickAuthParams): Promise<ZebuQuickAuthResult> {
+    const payload = this.buildQuickAuthPayload(params);
+    const raw = await this.postNoren<Record<string, unknown>>('QuickAuth', payload, false);
+
+    const stat = String(raw.stat ?? '');
+    const susertoken = String(raw.susertoken ?? '').trim();
+    if (stat !== 'Ok' || !susertoken) {
+      throw new Error(String(raw.emsg ?? 'Zebu MYNT QuickAuth failed.'));
     }
 
-    const body = `jData=${encodeURIComponent(JSON.stringify(payload))}`;
-    const res = await fetch(`${this.apiBaseUrl}/${endpoint}`, {
+    const uid = params.clientId.trim();
+    const actid = String(raw.actid || uid).trim();
+    const exarr = Array.isArray(raw.exarr) ? raw.exarr.map(String) : [];
+    const prarr = Array.isArray(raw.prarr)
+      ? raw.prarr
+          .map((p: unknown) =>
+            typeof p === 'object' && p !== null
+              ? String((p as Record<string, unknown>).s_prdt_ali ?? (p as Record<string, unknown>).prd ?? '')
+              : String(p)
+          )
+          .filter(Boolean)
+      : [];
+
+    return {
+      uid,
+      actid,
+      susertoken,
+      uname: raw.uname ? String(raw.uname) : undefined,
+      exarr,
+      prarr,
+      raw,
+    };
+  }
+
+  async logout(): Promise<void> {
+    if (!this.session?.susertoken) return;
+    try {
+      await this.postNoren<Record<string, unknown>>('Logout', { uid: this.session.uid }, true);
+    } catch {
+      // Ignore broker logout error during local disconnect cleanup
+    } finally {
+      this.session = null;
+    }
+  }
+
+  private async postNoren<T>(
+    endpoint: string,
+    payload: Record<string, unknown>,
+    authenticated: boolean
+  ): Promise<T> {
+    if (authenticated && !this.session?.susertoken) {
+      throw new Error('Zebu MYNT session is not connected.');
+    }
+
+    // Compact JSON (no spaces — equivalent to Python separators=(',', ':')), raw UTF-8 bytes
+    const compactJson = JSON.stringify(payload);
+    const rawBody = authenticated
+      ? `jData=${compactJson}&jKey=${this.session!.susertoken}`
+      : `jData=${compactJson}`;
+
+    const fetchOptions: RequestInit & { dispatcher?: unknown } = {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
-        Authorization: `Bearer ${this.credentials.accessToken}`,
       },
-      body,
-    });
+      body: Buffer.from(rawBody, 'utf8'),
+    };
 
+    // Optional static-IP HTTP/HTTPS proxy support
+    if (env.ZEBU_PROXY_URL) {
+      try {
+        const undiciMod = (await import('node:module'))
+          .createRequire(import.meta.url)('undici') as { ProxyAgent?: new (url: string) => unknown };
+        if (undiciMod.ProxyAgent) {
+          fetchOptions.dispatcher = new undiciMod.ProxyAgent(env.ZEBU_PROXY_URL);
+        }
+      } catch {
+        // Proceed with direct connection if undici ProxyAgent is unavailable
+      }
+    }
+
+    const res = await fetch(`${this.apiBaseUrl}/${endpoint}`, fetchOptions);
     const text = await res.text();
-    let parsed: unknown;
+
+    // ALWAYS parse JSON before throwing on HTTP >= 400 so NorenOMS `emsg` is surfaced directly
+    let parsed: unknown = null;
     try {
       parsed = JSON.parse(text);
     } catch {
-      throw new Error(`Zebu MYNT ${endpoint} returned non-JSON response (HTTP ${res.status})`);
+      if (!res.ok) {
+        throw new Error(`Zebu MYNT ${endpoint} failed with HTTP ${res.status}`);
+      }
+      throw new Error(`Zebu MYNT ${endpoint} returned non-JSON response.`);
     }
 
     if (!res.ok) {
@@ -138,32 +191,23 @@ export class ZebuMyntClient implements IBrokerClient {
         typeof parsed === 'object' && parsed !== null && 'emsg' in parsed
           ? String((parsed as Record<string, unknown>).emsg)
           : `HTTP ${res.status}`;
-      throw new Error(`Zebu MYNT ${endpoint} failed: ${emsg}`);
+      throw new Error(emsg);
+    }
+
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).stat === 'Not_Ok'
+    ) {
+      const emsg = String((parsed as Record<string, unknown>).emsg ?? `${endpoint} returned Not_Ok`);
+      // For order mutations, let caller inspect stat='Not_Ok' & emsg cleanly
+      if (endpoint !== 'PlaceOrder' && endpoint !== 'ModifyOrder' && endpoint !== 'CancelOrder') {
+        throw new Error(emsg);
+      }
     }
 
     return parsed as T;
-  }
-
-  async getUserDetails(): Promise<ZebuUserDetails> {
-    if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
-    const raw = await this.postNoren<Record<string, unknown>>('UserDetails', {
-      uid: this.credentials.clientId,
-    });
-
-    if (raw.stat === 'Not_Ok') {
-      throw new Error(String(raw.emsg ?? 'UserDetails failed'));
-    }
-
-    return {
-      uid: String(raw.uid ?? this.credentials.clientId),
-      actid: String(raw.actid ?? this.credentials.accountId),
-      uname: raw.uname ? String(raw.uname) : undefined,
-      exarr: Array.isArray(raw.exarr) ? raw.exarr.map(String) : [],
-      prarr: Array.isArray(raw.prarr)
-        ? (raw.prarr as Array<{ prd?: string; s_prdt_ali?: string }>)
-        : [],
-      stat: String(raw.stat ?? 'Ok'),
-    };
   }
 
   /**
@@ -171,15 +215,15 @@ export class ZebuMyntClient implements IBrokerClient {
    * availableMargin = cash + payin + brkcollamt - marginused
    */
   async getLimits(): Promise<ZebuLimitsSnapshot> {
-    if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
-    const raw = await this.postNoren<Record<string, unknown>>('Limits', {
-      uid: this.credentials.clientId,
-      actid: this.credentials.accountId,
-    });
-
-    if (raw.stat === 'Not_Ok') {
-      throw new Error(String(raw.emsg ?? 'Limits query failed'));
-    }
+    if (!this.session) throw new Error('Zebu MYNT session is not connected.');
+    const raw = await this.postNoren<Record<string, unknown>>(
+      'Limits',
+      {
+        uid: this.session.uid,
+        actid: this.session.actid,
+      },
+      true
+    );
 
     const cash = d(raw.cash as string | number | undefined, 0);
     const payin = d(raw.payin as string | number | undefined, 0);
@@ -212,12 +256,16 @@ export class ZebuMyntClient implements IBrokerClient {
       expiryDate?: string;
     }>
   > {
-    if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
-    const raw = await this.postNoren<Record<string, unknown>>('SearchScrip', {
-      uid: this.credentials.clientId,
-      exch: exchange,
-      stext: searchText,
-    });
+    if (!this.session) throw new Error('Zebu MYNT session is not connected.');
+    const raw = await this.postNoren<Record<string, unknown>>(
+      'SearchScrip',
+      {
+        uid: this.session.uid,
+        exch: exchange,
+        stext: searchText,
+      },
+      true
+    );
 
     const values = Array.isArray(raw.values) ? (raw.values as Array<Record<string, unknown>>) : [];
     return values.map((v) => ({
@@ -233,16 +281,16 @@ export class ZebuMyntClient implements IBrokerClient {
   }
 
   async getSecurityInfo(exchange: string, token: string): Promise<ZebuSecurityInfo> {
-    if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
-    const raw = await this.postNoren<Record<string, unknown>>('GetSecurityInfo', {
-      uid: this.credentials.clientId,
-      exch: exchange,
-      token,
-    });
-
-    if (raw.stat === 'Not_Ok') {
-      throw new Error(String(raw.emsg ?? 'GetSecurityInfo failed'));
-    }
+    if (!this.session) throw new Error('Zebu MYNT session is not connected.');
+    const raw = await this.postNoren<Record<string, unknown>>(
+      'GetSecurityInfo',
+      {
+        uid: this.session.uid,
+        exch: exchange,
+        token,
+      },
+      true
+    );
 
     const parsedFreeze = Number(raw.frzqty ?? 0);
     const freezeQty =
@@ -264,16 +312,16 @@ export class ZebuMyntClient implements IBrokerClient {
   }
 
   async getQuotes(exchange: string, token: string): Promise<ZebuQuote> {
-    if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
-    const raw = await this.postNoren<Record<string, unknown>>('GetQuotes', {
-      uid: this.credentials.clientId,
-      exch: exchange,
-      token,
-    });
-
-    if (raw.stat === 'Not_Ok') {
-      throw new Error(String(raw.emsg ?? 'GetQuotes failed'));
-    }
+    if (!this.session) throw new Error('Zebu MYNT session is not connected.');
+    const raw = await this.postNoren<Record<string, unknown>>(
+      'GetQuotes',
+      {
+        uid: this.session.uid,
+        exch: exchange,
+        token,
+      },
+      true
+    );
 
     return {
       exchange: String(raw.exch ?? exchange),
@@ -290,35 +338,17 @@ export class ZebuMyntClient implements IBrokerClient {
     };
   }
 
-  async getTimePriceSeries(params: {
-    exchange: string;
-    token: string;
-    startEpochSec: number;
-    endEpochSec: number;
-    intervalMinutes?: number;
-  }): Promise<Array<{ time: number; open: ReturnType<typeof d>; high: ReturnType<typeof d>; low: ReturnType<typeof d>; close: ReturnType<typeof d>; volume: number }>> {
-    if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
-    const raw = await this.postNoren<unknown>('TPSeries', {
-      uid: this.credentials.clientId,
-      exch: params.exchange,
-      token: params.token,
-      st: String(params.startEpochSec),
-      et: String(params.endEpochSec),
-      intrv: String(params.intervalMinutes ?? 1),
-    });
-
-    if (!Array.isArray(raw)) return [];
-    return raw
-      .map((item: Record<string, unknown>) => ({
-        time: Number(item.ssboe ?? 0),
-        open: d(item.into as string | undefined, 0),
-        high: d(item.inth as string | undefined, 0),
-        low: d(item.intl as string | undefined, 0),
-        close: d(item.intc as string | undefined, 0),
-        volume: Number(item.intv ?? 0),
-      }))
-      .filter((c) => c.time > 0)
-      .sort((a, b) => a.time - b.time);
+  async singleOrdHist(orderNumber: string): Promise<Array<Record<string, unknown>>> {
+    if (!this.session) throw new Error('Zebu MYNT session is not connected.');
+    const raw = await this.postNoren<unknown>(
+      'SingleOrdHist',
+      {
+        uid: this.session.uid,
+        norenordno: orderNumber,
+      },
+      true
+    );
+    return Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : [];
   }
 
   /**
@@ -326,10 +356,10 @@ export class ZebuMyntClient implements IBrokerClient {
    */
   placeOrder(req: ZebuPlaceOrderRequest): Promise<ZebuOrderResponse> {
     return this.rateLimiter.enqueue(`PlaceOrder:${req.tradingSymbol}`, async () => {
-      if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
+      if (!this.session) throw new Error('Zebu MYNT session is not connected.');
       const payload: Record<string, unknown> = {
-        uid: this.credentials.clientId,
-        actid: this.credentials.accountId,
+        uid: this.session.uid,
+        actid: this.session.actid,
         exch: req.exchange,
         tsym: req.tradingSymbol,
         qty: String(req.quantity),
@@ -339,14 +369,10 @@ export class ZebuMyntClient implements IBrokerClient {
         prctyp: req.orderType,
         ret: req.retention ?? 'DAY',
       };
-      if (req.triggerPrice !== undefined) {
-        payload.trgprc = req.triggerPrice;
-      }
-      if (req.remarks) {
-        payload.remarks = req.remarks;
-      }
+      if (req.triggerPrice !== undefined) payload.trgprc = req.triggerPrice;
+      if (req.remarks) payload.remarks = req.remarks;
 
-      const raw = await this.postNoren<Record<string, unknown>>('PlaceOrder', payload);
+      const raw = await this.postNoren<Record<string, unknown>>('PlaceOrder', payload, true);
       return {
         stat: raw.stat === 'Ok' ? 'Ok' : 'Not_Ok',
         norenordno: raw.norenordno ? String(raw.norenordno) : undefined,
@@ -361,9 +387,9 @@ export class ZebuMyntClient implements IBrokerClient {
    */
   modifyOrder(req: ZebuModifyOrderRequest): Promise<ZebuOrderResponse> {
     return this.rateLimiter.enqueue(`ModifyOrder:${req.orderNumber}`, async () => {
-      if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
+      if (!this.session) throw new Error('Zebu MYNT session is not connected.');
       const payload: Record<string, unknown> = {
-        uid: this.credentials.clientId,
+        uid: this.session.uid,
         norenordno: req.orderNumber,
         exch: req.exchange,
         tsym: req.tradingSymbol,
@@ -371,11 +397,9 @@ export class ZebuMyntClient implements IBrokerClient {
         prctyp: req.orderType,
         prc: req.price,
       };
-      if (req.triggerPrice !== undefined) {
-        payload.trgprc = req.triggerPrice;
-      }
+      if (req.triggerPrice !== undefined) payload.trgprc = req.triggerPrice;
 
-      const raw = await this.postNoren<Record<string, unknown>>('ModifyOrder', payload);
+      const raw = await this.postNoren<Record<string, unknown>>('ModifyOrder', payload, true);
       return {
         stat: raw.stat === 'Ok' ? 'Ok' : 'Not_Ok',
         norenordno: raw.result ? String(raw.result) : req.orderNumber,
@@ -390,11 +414,15 @@ export class ZebuMyntClient implements IBrokerClient {
    */
   cancelOrder(orderNumber: string): Promise<ZebuOrderResponse> {
     return this.rateLimiter.enqueue(`CancelOrder:${orderNumber}`, async () => {
-      if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
-      const raw = await this.postNoren<Record<string, unknown>>('CancelOrder', {
-        uid: this.credentials.clientId,
-        norenordno: orderNumber,
-      });
+      if (!this.session) throw new Error('Zebu MYNT session is not connected.');
+      const raw = await this.postNoren<Record<string, unknown>>(
+        'CancelOrder',
+        {
+          uid: this.session.uid,
+          norenordno: orderNumber,
+        },
+        true
+      );
       return {
         stat: raw.stat === 'Ok' ? 'Ok' : 'Not_Ok',
         norenordno: orderNumber,
@@ -405,10 +433,8 @@ export class ZebuMyntClient implements IBrokerClient {
   }
 
   async getOrderBook(): Promise<ZebuOrderBookEntry[]> {
-    if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
-    const raw = await this.postNoren<unknown>('OrderBook', {
-      uid: this.credentials.clientId,
-    });
+    if (!this.session) throw new Error('Zebu MYNT session is not connected.');
+    const raw = await this.postNoren<unknown>('OrderBook', { uid: this.session.uid }, true);
     if (!Array.isArray(raw)) return [];
     return raw.map((row: Record<string, unknown>) => ({
       norenordno: String(row.norenordno ?? ''),
@@ -431,11 +457,12 @@ export class ZebuMyntClient implements IBrokerClient {
   }
 
   async getTradeBook(): Promise<ZebuTradeBookEntry[]> {
-    if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
-    const raw = await this.postNoren<unknown>('TradeBook', {
-      uid: this.credentials.clientId,
-      actid: this.credentials.accountId,
-    });
+    if (!this.session) throw new Error('Zebu MYNT session is not connected.');
+    const raw = await this.postNoren<unknown>(
+      'TradeBook',
+      { uid: this.session.uid, actid: this.session.actid },
+      true
+    );
     if (!Array.isArray(raw)) return [];
     return raw.map((row: Record<string, unknown>) => ({
       norenordno: String(row.norenordno ?? ''),
@@ -450,11 +477,12 @@ export class ZebuMyntClient implements IBrokerClient {
   }
 
   async getPositionBook(): Promise<ZebuPositionBookEntry[]> {
-    if (!this.credentials) throw new Error('Zebu MYNT session is not authenticated.');
-    const raw = await this.postNoren<unknown>('PositionBook', {
-      uid: this.credentials.clientId,
-      actid: this.credentials.accountId,
-    });
+    if (!this.session) throw new Error('Zebu MYNT session is not connected.');
+    const raw = await this.postNoren<unknown>(
+      'PositionBook',
+      { uid: this.session.uid, actid: this.session.actid },
+      true
+    );
     if (!Array.isArray(raw)) return [];
     return raw.map((row: Record<string, unknown>) => ({
       exch: String(row.exch ?? ''),
