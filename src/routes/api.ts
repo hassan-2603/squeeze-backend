@@ -35,7 +35,7 @@ export interface ApiDependencies {
 const updateSettingsSchema = z.object({
   allocationMode: z.enum(['FIXED_LOTS', 'FIXED_PREMIUM']).optional(),
   fixedLots: z.number().int().min(1).max(500).optional(),
-  capitalPercent: z.number().min(1).max(100).optional(),
+  capitalPercent: z.number().min(0.1).max(100).optional(),
   multiStrikeEnabled: z.boolean().optional(),
   strikeCount: z
     .number()
@@ -491,12 +491,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
 
       if (
         current.sessionLocked &&
-        input.allocationMode &&
-        input.allocationMode !== current.allocationMode
+        ((input.allocationMode && input.allocationMode !== current.allocationMode) ||
+          (input.capitalPercent !== undefined &&
+            !d(input.capitalPercent).eq(d(current.capitalPercent))))
       ) {
         res.status(409).json({
           error:
-            'Trade Allocation Mode is locked for the active session. Click "Disable New Entries" to unlock.',
+            'Trade Allocation Mode and % of Fund Cap are locked for the active session. Click "Disable New Entries" to unlock.',
         });
         return;
       }
