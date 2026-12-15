@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
+import { env } from '../config/env.js';
 import { prisma } from '../db/prisma.js';
 import { encryptSecret } from '../utils/crypto.js';
 import { d } from '../utils/decimal.js';
@@ -56,10 +57,12 @@ const updateSettingsSchema = z.object({
 });
 
 const oauthConnectSchema = z.object({
-  code: z.string().min(1),
-  appKey: z.string().min(1),
-  secretKey: z.string().min(1),
-  clientId: z.string().optional(),
+  clientId: z.string().trim().min(1, 'Client ID / User ID is required'),
+  oauthClientId: z.string().trim().optional(),
+  apiSecret: z.string().trim().min(1).optional(),
+  secretKey: z.string().trim().min(1).optional(),
+  appKey: z.string().trim().optional(),
+  code: z.string().trim().min(1, 'Authorization Code is required'),
 });
 
 export function createApiRouter(deps: ApiDependencies): Router {
@@ -704,18 +707,56 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
   });
 
-  router.post('/zebu/oauth/connect', async (req: Request, res: Response) => {
+  // Zebu MYNT OAuth 2.0 Callback -> redirects to <FRONTEND_ORIGIN>/?zebu_code=<code>
+  router.get('/zebu/oauth/callback', (req: Request, res: Response) => {
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const frontendOrigin = (
+      process.env.FRONTEND_ORIGIN ||
+      env.CORS_ORIGIN.split(',')[0]?.trim() ||
+      'http://localhost:5173'
+    ).replace(/\/+$/, '');
+
+    if (!code) {
+      res.redirect(`${frontendOrigin}/?zebu_error=missing_code`);
+      return;
+    }
+    res.redirect(`${frontendOrigin}/?zebu_code=${encodeURIComponent(code)}`);
+  });
+
+  const handleZebuOAuthConnect = async (req: Request, res: Response) => {
     try {
       const parsed = oauthConnectSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: 'code, appKey, and secretKey are required.' });
+        res.status(400).json({
+          error: parsed.error.issues.map((i) => i.message).join('; '),
+        });
         return;
       }
 
-      const tokenRes = await zebuClient.exchangeOAuthCode(parsed.data);
+      const clientId = parsed.data.clientId.toUpperCase();
+      const oauthClientId = (
+        parsed.data.oauthClientId ||
+        parsed.data.appKey ||
+        `${clientId}_U`
+      ).trim();
+      const apiSecret = (parsed.data.apiSecret || parsed.data.secretKey || '').trim();
+      const authCode = parsed.data.code.trim();
+
+      if (!apiSecret) {
+        res.status(400).json({ error: 'API Secret Key is required.' });
+        return;
+      }
+
+      const tokenRes = await zebuClient.exchangeOAuthCode({
+        code: authCode,
+        appKey: oauthClientId,
+        secretKey: apiSecret,
+        clientId,
+      });
+
       const creds = {
-        clientId: tokenRes.clientId,
-        accountId: tokenRes.accountId,
+        clientId: tokenRes.clientId || clientId,
+        accountId: tokenRes.accountId || clientId,
         accessToken: tokenRes.accessToken,
       };
       zebuClient.setCredentials(creds);
@@ -737,8 +778,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
           clientName: userDetails.uname ?? tokenRes.clientName,
           encryptedAccessToken: encryptSecret(tokenRes.accessToken),
           encryptedRefreshToken: tokenRes.refreshToken ? encryptSecret(tokenRes.refreshToken) : null,
-          encryptedAppKey: encryptSecret(parsed.data.appKey),
-          encryptedSecretKey: encryptSecret(parsed.data.secretKey),
+          encryptedAppKey: encryptSecret(oauthClientId),
+          encryptedSecretKey: encryptSecret(apiSecret),
           exchanges: userDetails.exarr,
           productTypes: userDetails.prarr.map((p) => p.s_prdt_ali || p.prd || '').filter(Boolean),
           status: 'CONNECTED',
@@ -757,8 +798,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
           clientName: userDetails.uname ?? tokenRes.clientName,
           encryptedAccessToken: encryptSecret(tokenRes.accessToken),
           encryptedRefreshToken: tokenRes.refreshToken ? encryptSecret(tokenRes.refreshToken) : null,
-          encryptedAppKey: encryptSecret(parsed.data.appKey),
-          encryptedSecretKey: encryptSecret(parsed.data.secretKey),
+          encryptedAppKey: encryptSecret(oauthClientId),
+          encryptedSecretKey: encryptSecret(apiSecret),
           exchanges: userDetails.exarr,
           productTypes: userDetails.prarr.map((p) => p.s_prdt_ali || p.prd || '').filter(Boolean),
           status: 'CONNECTED',
@@ -793,7 +834,10 @@ export function createApiRouter(deps: ApiDependencies): Router {
       zebuClient.setCredentials(null);
       res.status(400).json({ error: err instanceof Error ? err.message : 'OAuth connection failed' });
     }
-  });
+  };
+
+  router.post('/zebu/connect-oauth', handleZebuOAuthConnect);
+  router.post('/zebu/oauth/connect', handleZebuOAuthConnect);
 
   router.post('/zebu/refresh-margin', async (_req: Request, res: Response) => {
     try {
