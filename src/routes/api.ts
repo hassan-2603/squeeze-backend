@@ -581,8 +581,20 @@ export function createApiRouter(deps: ApiDependencies): Router {
       }
       const config = await strategyEngine.getOrCreateConfig();
       const targetUnderlying = config.underlyingSymbol.trim().toUpperCase();
-      // Search with a realistic strike suffix or exact underlying name to avoid SENSEX50 collisions
-      const scrips = await zebuClient.searchScrip(config.exchange, `${targetUnderlying} CE`);
+
+      // Use live underlying index LTP rounded to strikeStep so SearchScrip returns exact SENSEX options (not SENSEX50)
+      let searchHint = `${targetUnderlying} CE`;
+      try {
+        const idxQuote = await zebuClient.getQuotes(config.underlyingExchange, config.underlyingToken);
+        if (idxQuote.ltp.gt(0)) {
+          const atm = computeAtmStrike(idxQuote.ltp, config.strikeStep).toFixed(0);
+          searchHint = `${targetUnderlying} ${atm} CE`;
+        }
+      } catch {
+        // Fallback if index quote unavailable
+      }
+
+      const scrips = await zebuClient.searchScrip(config.exchange, searchHint);
       const exactUnderlyingOptions = scrips.filter((s) => {
         const isOption = s.optionType === 'CE' || s.optionType === 'PE';
         if (!isOption) return false;
@@ -595,7 +607,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const optionContract = exactUnderlyingOptions[0];
       if (!optionContract) {
         res.status(404).json({
-          error: `No exact ${config.exchange} ${targetUnderlying} option contracts found.`,
+          error: `No exact ${config.exchange} ${targetUnderlying} option contracts found (query: "${searchHint}").`,
         });
         return;
       }
