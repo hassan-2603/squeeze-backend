@@ -705,6 +705,20 @@ export class ExecutionEngine {
     const productType = params.productType ?? 'M';
     const exitOrderIds: string[] = [];
 
+    // BSE BFO options frequently reject pure MKT orders -> use marketable LMT SELL (LTP * 0.85, min 1 tick)
+    const tickSize = d(position.tickSize, '0.05');
+    let exitRefLtp = d(position.liveLtp);
+    try {
+      const q = await this.broker.getQuotes(position.exchange, position.token);
+      if (q.ltp.gt(0)) exitRefLtp = q.ltp;
+    } catch {
+      // Fallback to stored liveLtp
+    }
+    const useMarketableLmt = exitRefLtp.gt(0);
+    const marketableExitPrice = useMarketableLmt
+      ? Decimal.max(tickSize, floorToTick(exitRefLtp.mul('0.85'), tickSize))
+      : d(0);
+
     for (const slice of exitSlices) {
       const row = await prisma.orderSlice.create({
         data: {
@@ -717,10 +731,10 @@ export class ExecutionEngine {
           tradingSymbol: position.tradingSymbol,
           side: OrderSide.SELL,
           purpose: params.purpose,
-          orderType: OrderType.MKT,
+          orderType: useMarketableLmt ? OrderType.LMT : OrderType.MKT,
           productType,
           requestedQty: slice.quantity,
-          limitPrice: '0.0000',
+          limitPrice: useMarketableLmt ? marketableExitPrice.toFixed(4) : '0.0000',
           status: OrderStatus.QUEUED,
         },
       });
@@ -729,10 +743,10 @@ export class ExecutionEngine {
         exchange: position.exchange,
         tradingSymbol: position.tradingSymbol,
         quantity: slice.quantity,
-        price: '0',
+        price: useMarketableLmt ? marketableExitPrice.toFixed(2) : '0',
         productType,
         side: 'S',
-        orderType: 'MKT',
+        orderType: useMarketableLmt ? 'LMT' : 'MKT',
         retention: 'DAY',
         remarks: `${params.purpose}:${slice.sliceIndex}/${slice.totalSlices}`,
       });

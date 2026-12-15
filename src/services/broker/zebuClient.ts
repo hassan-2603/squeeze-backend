@@ -428,11 +428,13 @@ export class ZebuMyntClient implements IBrokerClient {
         exch: req.exchange,
         tsym: req.tradingSymbol,
         qty: String(req.quantity),
+        dscqty: '0',
         prc: req.price,
         prd: req.productType,
         trantype: req.side,
         prctyp: req.orderType,
         ret: req.retention ?? 'DAY',
+        ordersource: 'API',
       };
       if (req.triggerPrice !== undefined) payload.trgprc = req.triggerPrice;
       if (req.remarks) payload.remarks = req.remarks;
@@ -461,6 +463,7 @@ export class ZebuMyntClient implements IBrokerClient {
         qty: String(req.quantity),
         prctyp: req.orderType,
         prc: req.price,
+        ret: 'DAY',
       };
       if (req.triggerPrice !== undefined) payload.trgprc = req.triggerPrice;
 
