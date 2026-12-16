@@ -61,13 +61,12 @@ function feed30FlatCandles(
 
 describe('SensexSqueezeEverydayStrategy — Exact Rule Verification', () => {
   it('1-2. Valid squeeze (< 0.15%) followed by CE breakout and PE breakout, entry strictly at next minute open', () => {
-    // CE breakout test
+    // CE breakout test (10:30 IST default: 30 candles from 10:00 to 10:29 -> zero pre-10:00 candles!)
     const ceStrat = new SensexSqueezeEverydayStrategy();
     ceStrat.resetForNewSession('2026-12-15');
-    // 30 candles from 09:30 to 09:59, range [80000, 80100] -> width 100 < 80120 * 0.0015 (120.18)
-    feed30FlatCandles(ceStrat, '2026-12-15', 9, 30, 80000, 80100);
+    feed30FlatCandles(ceStrat, '2026-12-15', 10, 0, 80000, 80100);
 
-    const sigCandle = makeCandle('2026-12-15', 10, 0, 80080, 80130, 80070, 80120);
+    const sigCandle = makeCandle('2026-12-15', 10, 30, 80080, 80130, 80070, 80120);
     const clock = getIstClock(new Date(sigCandle.bucketTime * 1000));
     const res = ceStrat.onCandleClose(sigCandle, clock);
 
@@ -76,14 +75,14 @@ describe('SensexSqueezeEverydayStrategy — Exact Rule Verification', () => {
     expect(res.signal?.triggerPrice.toFixed(2)).toBe('80120.00');
     expect(res.signal?.executeAtBucket).toBe(sigCandle.bucketTime + 60);
 
-    // Must NOT execute during signal candle (10:00:45)
+    // Must NOT execute during signal candle (10:30:45)
     const duringSig = ceStrat.onIndexTick(
       { exchange: 'BSE', token: '1', ltp: d(80125), timestampMs: (sigCandle.bucketTime + 45) * 1000 },
       clock
     );
     expect(duringSig.signalToExecuteNow).toBeNull();
 
-    // Executes strictly at next minute open (10:01:00)
+    // Executes strictly at next minute open (10:31:00)
     const nextMinOpen = ceStrat.onIndexTick(
       { exchange: 'BSE', token: '1', ltp: d(80122), timestampMs: (sigCandle.bucketTime + 60) * 1000 },
       clock
@@ -93,10 +92,19 @@ describe('SensexSqueezeEverydayStrategy — Exact Rule Verification', () => {
     // PE breakout test
     const peStrat = new SensexSqueezeEverydayStrategy();
     peStrat.resetForNewSession('2026-12-15');
-    feed30FlatCandles(peStrat, '2026-12-15', 9, 30, 80000, 80100);
-    const peCandle = makeCandle('2026-12-15', 10, 0, 80020, 80030, 79980, 79990);
+    feed30FlatCandles(peStrat, '2026-12-15', 10, 0, 80000, 80100);
+    const peCandle = makeCandle('2026-12-15', 10, 30, 80020, 80030, 79980, 79990);
     const peRes = peStrat.onCandleClose(peCandle, clock);
     expect(peRes.signal?.direction).toBe('PE');
+
+    // Verify pre-10:30 breakout (using pre-10:00 candles) is strictly BLOCKED
+    const pre1030Strat = new SensexSqueezeEverydayStrategy();
+    pre1030Strat.resetForNewSession('2026-12-15');
+    feed30FlatCandles(pre1030Strat, '2026-12-15', 9, 30, 80000, 80100);
+    const earlyBreak = makeCandle('2026-12-15', 10, 10, 80080, 80150, 80070, 80140);
+    expect(
+      pre1030Strat.onCandleClose(earlyBreak, getIstClock(new Date(earlyBreak.bucketTime * 1000))).signal
+    ).toBeNull();
   });
 
   it('3-4. Range strictly < 0.15%: equality (== 0.15%) and > 0.15% do NOT qualify', () => {
@@ -123,29 +131,29 @@ describe('SensexSqueezeEverydayStrategy — Exact Rule Verification', () => {
 
     // Only 20 candles (< 30) -> no signal
     for (let i = 0; i < 20; i++) {
-      const c = makeCandle('2026-12-15', 9, 40 + i, 80050, 80080, 80020, 80050);
+      const c = makeCandle('2026-12-15', 10, 10 + i, 80050, 80080, 80020, 80050);
       expect(strat.onCandleClose(c, getIstClock(new Date(c.bucketTime * 1000))).signal).toBeNull();
     }
 
-    // Complete 30 candles by 10:10
+    // Complete 30 candles by 10:40
     for (let i = 0; i < 10; i++) {
-      const c = makeCandle('2026-12-15', 10, i, 80050, 80080, 80020, 80050);
+      const c = makeCandle('2026-12-15', 10, 30 + i, 80050, 80080, 80020, 80050);
       strat.onCandleClose(c, getIstClock(new Date(c.bucketTime * 1000)));
     }
 
     // Wick crosses above 80080 (high = 80120) but closes inside (80075) -> NO signal
-    const wickCandle = makeCandle('2026-12-15', 10, 10, 80060, 80120, 80050, 80075);
+    const wickCandle = makeCandle('2026-12-15', 10, 40, 80060, 80120, 80050, 80075);
     expect(
       strat.onCandleClose(wickCandle, getIstClock(new Date(wickCandle.bucketTime * 1000))).signal
     ).toBeNull();
 
-    // Duplicate message for 10:10 -> ignored
+    // Duplicate message for 10:40 -> ignored
     expect(
       strat.onCandleClose(wickCandle, getIstClock(new Date(wickCandle.bucketTime * 1000))).signal
     ).toBeNull();
 
-    // Valid CE breakout at 10:11 -> first signal generated
-    const breakCandle = makeCandle('2026-12-15', 10, 11, 80075, 80140, 80070, 80135);
+    // Valid CE breakout at 10:41 -> first signal generated
+    const breakCandle = makeCandle('2026-12-15', 10, 41, 80075, 80140, 80070, 80135);
     const sig1 = strat.onCandleClose(
       breakCandle,
       getIstClock(new Date(breakCandle.bucketTime * 1000))
@@ -153,7 +161,7 @@ describe('SensexSqueezeEverydayStrategy — Exact Rule Verification', () => {
     expect(sig1.signal?.direction).toBe('CE');
 
     // Second breakout candle later same day -> NEVER generates a second trade
-    const breakCandle2 = makeCandle('2026-12-15', 10, 20, 80135, 80200, 80130, 80190);
+    const breakCandle2 = makeCandle('2026-12-15', 10, 50, 80135, 80200, 80130, 80190);
     const sig2 = strat.onCandleClose(
       breakCandle2,
       getIstClock(new Date(breakCandle2.bucketTime * 1000))
@@ -176,12 +184,12 @@ describe('SensexSqueezeEverydayStrategy — Exact Rule Verification', () => {
   it('21-42. Option SL (50%), Target (+100%), NO Break-Even/Trailing, Original-Range ISL (next-minute exit), and 15:15 Time Exit', () => {
     const strat = new SensexSqueezeEverydayStrategy();
     strat.resetForNewSession('2026-12-15');
-    feed30FlatCandles(strat, '2026-12-15', 9, 30, 80000, 80100);
+    feed30FlatCandles(strat, '2026-12-15', 10, 0, 80000, 80100);
 
-    // Trigger CE breakout at 10:00
-    const sigBar = makeCandle('2026-12-15', 10, 0, 80090, 80140, 80080, 80130);
+    // Trigger CE breakout at 10:30
+    const sigBar = makeCandle('2026-12-15', 10, 30, 80090, 80140, 80080, 80130);
     strat.onCandleClose(sigBar, getIstClock(new Date(sigBar.bucketTime * 1000)));
-    // Open entry at 10:01
+    // Open entry at 10:31
     strat.onIndexTick(
       { exchange: 'BSE', token: '1', ltp: d(80130), timestampMs: (sigBar.bucketTime + 60) * 1000 },
       getIstClock()
@@ -218,13 +226,13 @@ describe('SensexSqueezeEverydayStrategy — Exact Rule Verification', () => {
     expect(tgt?.immediate).toBe(true);
 
     // ISL check for CE: wick below original low (80000) but close above (80005) -> NO ISL!
-    const wickBelow = makeCandle('2026-12-15', 10, 15, 80050, 80060, 79970, 80005);
+    const wickBelow = makeCandle('2026-12-15', 10, 45, 80050, 80060, 79970, 80005);
     expect(
       strat.onCandleClose(wickBelow, getIstClock(new Date(wickBelow.bucketTime * 1000))).exit
     ).toBeNull();
 
-    // ISL breach: completed candle closes strictly below original low (79995 < 80000) -> schedules exit at 10:17
-    const closeBelow = makeCandle('2026-12-15', 10, 16, 80005, 80010, 79980, 79995);
+    // ISL breach: completed candle closes strictly below original low (79995 < 80000) -> schedules exit at 10:47
+    const closeBelow = makeCandle('2026-12-15', 10, 46, 80005, 80010, 79980, 79995);
     const islRes = strat.onCandleClose(
       closeBelow,
       getIstClock(new Date(closeBelow.bucketTime * 1000))
@@ -349,7 +357,7 @@ describe('196-Trade Historical Parity Regression (PnL_Dashboard_Nov2026.html)', 
       const dayBars = fixture.indexBars[`SENSEX|${trade.date}`];
       expect(dayBars).toBeDefined();
 
-      const strategy = new SensexSqueezeEverydayStrategy();
+      const strategy = new SensexSqueezeEverydayStrategy({ scanStartMinutes: 10 * 60 });
       strategy.resetForNewSession(trade.date);
 
       let matchedSignal = false;
