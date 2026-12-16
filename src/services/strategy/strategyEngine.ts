@@ -571,11 +571,28 @@ export class StrategyEngine {
 
       const purpose = instruction.reason === 'TIME' ? 'TIME_EXIT' : 'STRATEGY_EXIT';
       for (const pos of openPositions) {
-        await this.executionEngine.exitPositionSafely({
-          positionId: pos.id,
-          purpose,
-          reason: instruction.label,
-        });
+        let lastErr: unknown = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            await this.executionEngine.exitPositionSafely({
+              positionId: pos.id,
+              purpose,
+              reason: instruction.label,
+            });
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (attempt < 3) {
+              await executionLogger.warn(
+                'STRATEGY_EXIT_RETRY',
+                `Retrying exit (${attempt}/3) for ${pos.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`
+              );
+              await new Promise((r) => setTimeout(r, 1_000));
+            }
+          }
+        }
+        if (lastErr) throw lastErr;
       }
 
       this.strategy.markDayCompleted?.(`Day completed via ${instruction.reason}`);
