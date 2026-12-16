@@ -97,13 +97,13 @@ describe('SensexSqueezeEverydayStrategy — Exact Rule Verification', () => {
     const peRes = peStrat.onCandleClose(peCandle, clock);
     expect(peRes.signal?.direction).toBe('PE');
 
-    // Verify pre-10:30 breakout (using pre-10:00 candles) is strictly BLOCKED
-    const pre1030Strat = new SensexSqueezeEverydayStrategy();
-    pre1030Strat.resetForNewSession('2026-12-15');
-    feed30FlatCandles(pre1030Strat, '2026-12-15', 9, 30, 80000, 80100);
-    const earlyBreak = makeCandle('2026-12-15', 10, 10, 80080, 80150, 80070, 80140);
+    // Verify pre-10:00 breakout is strictly BLOCKED (entries only after 10:00 IST)
+    const pre1000Strat = new SensexSqueezeEverydayStrategy();
+    pre1000Strat.resetForNewSession('2026-12-15');
+    feed30FlatCandles(pre1000Strat, '2026-12-15', 9, 20, 80000, 80100);
+    const earlyBreak = makeCandle('2026-12-15', 9, 55, 80080, 80150, 80070, 80140);
     expect(
-      pre1030Strat.onCandleClose(earlyBreak, getIstClock(new Date(earlyBreak.bucketTime * 1000))).signal
+      pre1000Strat.onCandleClose(earlyBreak, getIstClock(new Date(earlyBreak.bucketTime * 1000))).signal
     ).toBeNull();
   });
 

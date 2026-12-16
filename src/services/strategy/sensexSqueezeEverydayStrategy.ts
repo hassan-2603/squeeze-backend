@@ -16,7 +16,7 @@ import {
 
 const SQUEEZE_WINDOW_CANDLES = 30;
 const SQUEEZE_THRESHOLD_RATIO = d('0.0015'); // Strictly < 0.15%
-const DEFAULT_SCAN_START_MINUTES = 10 * 60 + 30; // 10:30 IST (first 30-candle window = 10:00–10:29, zero pre-10:00 candles)
+const DEFAULT_SCAN_START_MINUTES = 10 * 60; // 10:00 IST (uses preceding 30 completed candles; entries strictly after 10:00)
 const SCAN_END_MINUTES = 14 * 60; // 14:00 IST (2:00 PM)
 const FINAL_EXIT_HOUR = 15;
 const FINAL_EXIT_MINUTE = 15; // 15:15 IST (3:15 PM)
@@ -57,7 +57,7 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
   private tradingDate = '';
   private status: StrategyLifecycleState = 'STOPPED';
   private openingReference: Decimal | null = null;
-  private triggerSummary = 'Awaiting 10:30 IST squeeze scan window (10:00–10:29 candles)';
+  private triggerSummary = 'Awaiting 10:00 IST squeeze scan window';
   private completedCandles: CandleBar[] = [];
   private processedBuckets = new Set<number>();
 
@@ -341,12 +341,10 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
     // Now append current completed candle to history
     this.completedCandles.push(candle);
 
-    // Enforce scan window: default 10:30 AM (10:00–10:29 lookback) to 2:00 PM IST (inclusive)
+    // Enforce scan window: 10:00 AM to 2:00 PM IST (inclusive; uses preceding 30 completed candles)
     if (candleMin < this.scanStartMinutes) {
       this.status = 'READY';
-      const hh = String(Math.floor(this.scanStartMinutes / 60)).padStart(2, '0');
-      const mm = String(this.scanStartMinutes % 60).padStart(2, '0');
-      this.triggerSummary = `Collecting 1-min candles (${this.completedCandles.length} total) — scan starts ${hh}:${mm} IST (no pre-10:00 candles in range)`;
+      this.triggerSummary = `Collecting 1-min candles (${this.completedCandles.length}/${SQUEEZE_WINDOW_CANDLES}) — scan starts 10:00 IST`;
       return { signal: null, exit: null };
     }
 
