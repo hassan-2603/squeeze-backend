@@ -311,7 +311,11 @@ export class ReconciliationService {
         }
       }
 
-      // 4. Flag unrelated external broker positions (that our strategy NEVER placed ENTRY orders for)
+      // 4. Flag unrelated external broker positions ONLY for this strategy's exchange & underlying (e.g. BFO:SENSEX)
+      //    Unrelated NFO/NSE/MCX holdings (like NIFTY options or stocks) in the same account are safely ignored.
+      const cfg = await prisma.tradingConfig.findUnique({ where: { id: 1 } });
+      const targetExch = (cfg?.exchange ?? 'BFO').toUpperCase();
+      const targetSym = (cfg?.underlyingSymbol ?? 'SENSEX').toUpperCase();
       const trackedOpenKeys = new Set(
         (await prisma.position.findMany({ where: { status: 'OPEN' } })).map(
           (p) => `${p.exchange}|${p.tradingSymbol}`
@@ -319,13 +323,19 @@ export class ReconciliationService {
       );
       for (const bp of positionBook) {
         if (bp.netqty === 0) continue;
+        const isSameStrategyInstrument =
+          bp.exch.toUpperCase() === targetExch &&
+          bp.tsym.toUpperCase().startsWith(targetSym) &&
+          !/^SENSEX50/i.test(bp.tsym);
+        if (!isSameStrategyInstrument) continue;
+
         const key = `${bp.exch}|${bp.tsym}`;
         if (!trackedOpenKeys.has(key) && !groupedByContract.has(key)) {
           summary.externalUnmatchedPositions += 1;
           strategy.setLifecycleState?.('RECONCILIATION_REQUIRED');
           await executionLogger.warn(
             'RECONCILIATION_REQUIRED',
-            `Unmatched external broker position detected: ${bp.exch}:${bp.tsym} netqty=${bp.netqty} (not opened by strategy).`
+            `Unmatched external ${targetExch}:${targetSym} broker position detected: ${bp.exch}:${bp.tsym} netqty=${bp.netqty} (not opened by strategy).`
           );
         }
       }

@@ -35,6 +35,11 @@ describe('Production Real-Money Checklist (Checks 3, 5, 8)', () => {
       ]),
     };
 
+    vi.spyOn(prisma.tradingConfig, 'findUnique').mockResolvedValue({
+      id: 1,
+      exchange: 'BFO',
+      underlyingSymbol: 'SENSEX',
+    } as never);
     vi.spyOn(prisma.orderSlice, 'findMany').mockResolvedValue([]);
     vi.spyOn(prisma.position, 'findMany').mockResolvedValue([]);
     vi.spyOn(prisma.executionLog, 'create').mockResolvedValue({
