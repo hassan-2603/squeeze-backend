@@ -159,12 +159,15 @@ export class ReconciliationService {
         }
       }
 
-      // 2. Promote delayed ENTRY BUY fills into Positions & cover uncovered SL delta
+      // 2. Promote delayed ENTRY BUY fills (today's IST session only) into Positions & cover uncovered SL delta
+      const tradingDate = getIstDateString();
+      const todayIstStartUtc = new Date(`${tradingDate}T00:00:00+05:30`);
       const entrySlicesToday = await prisma.orderSlice.findMany({
         where: {
           purpose: OrderPurpose.ENTRY,
           side: OrderSide.BUY,
           filledQty: { gt: 0 },
+          createdAt: { gte: todayIstStartUtc },
         },
       });
 
@@ -176,7 +179,6 @@ export class ReconciliationService {
         groupedByContract.set(key, list);
       }
 
-      const tradingDate = getIstDateString();
       const strategy = this.getStrategy();
 
       for (const [contractKey, slices] of groupedByContract.entries()) {
@@ -285,6 +287,7 @@ export class ReconciliationService {
         }
 
         // Idempotently place ONLY the uncovered delta of exchange-side SL-LMT orders
+        if (this.executionEngine.isExitInProgress()) continue;
         const deltaCovered = await this.executionEngine.ensureExchangeSlCoverage(position);
         summary.slDeltaQtyCovered += deltaCovered;
       }

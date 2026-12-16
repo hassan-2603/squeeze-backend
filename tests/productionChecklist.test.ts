@@ -206,4 +206,51 @@ describe('Production Real-Money Checklist (Checks 3, 5, 8)', () => {
     ]);
     expect(strategy.getState().openingReference?.toFixed(2)).toBe('84500.00');
   });
+
+  it('Exit lock hardening: ensureExchangeSlCoverage places ZERO SL-LMT orders while exit lock is active and releases cleanly in finally', async () => {
+    const placeOrder = vi.fn().mockResolvedValue({ stat: 'Ok', norenordno: 'SL_SHOULD_NOT_SEND' });
+    const mockBroker: Partial<IBrokerClient> = { placeOrder };
+    const engine = new ExecutionEngine(mockBroker as IBrokerClient);
+
+    const fakeOpenPos = {
+      id: 'pos-lock',
+      sessionId: 'sess-lock',
+      tradingDate: '2026-12-17',
+      exchange: 'BFO',
+      token: '858017',
+      tradingSymbol: 'SENSEX26D1784000CE',
+      strikePrice: '84000.00',
+      optionType: 'CE',
+      expiryDate: '17-DEC-2026',
+      strikeRole: 'ATM',
+      lotSize: 20,
+      tickSize: '0.0500',
+      freezeQty: 1000,
+      requestedLots: 50,
+      filledLots: 50,
+      quantity: 1000,
+      avgEntryPrice: '300.0000',
+      liveLtp: '260.0000',
+      initialSlPrice: '150.0000',
+      activeSlPrice: '150.0000',
+      targetPrice: '600.0000',
+      breakevenTriggerPrice: null,
+      breakevenActivated: false,
+      unrealizedPnl: '-40000.0000',
+      status: 'OPEN',
+      openedAt: new Date(),
+      closedAt: null,
+      exitPrice: null,
+      exitReason: null,
+    } as never;
+
+    expect(engine.isExitInProgress()).toBe(false);
+    await engine.withExitLock(async () => {
+      expect(engine.isExitInProgress()).toBe(true);
+      const placed = await engine.ensureExchangeSlCoverage(fakeOpenPos);
+      expect(placed).toBe(0);
+    });
+    expect(engine.isExitInProgress()).toBe(false);
+    expect(placeOrder).not.toHaveBeenCalled();
+  });
 });

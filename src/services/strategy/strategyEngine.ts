@@ -558,6 +558,41 @@ export class StrategyEngine {
     );
   }
 
+  private async exitPositionWithRetry(params: {
+    positionId: string;
+    tradingSymbol: string;
+    purpose: 'TIME_EXIT' | 'STRATEGY_EXIT' | 'EMERGENCY_EXIT';
+    reason: string;
+    maxAttempts?: number;
+  }): Promise<void> {
+    const maxAttempts = params.maxAttempts ?? 3;
+    // Hold exit lock across all retry attempts (including sleep) so reconciliation never re-places SL mid-retry
+    await this.executionEngine.withExitLock(async () => {
+      let lastErr: unknown = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          await this.executionEngine.exitPositionSafely({
+            positionId: params.positionId,
+            purpose: params.purpose,
+            reason: params.reason,
+          });
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < maxAttempts) {
+            await executionLogger.warn(
+              'STRATEGY_EXIT_RETRY',
+              `Retrying exit (${attempt}/${maxAttempts}) for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`
+            );
+            await new Promise((r) => setTimeout(r, 1_000));
+          }
+        }
+      }
+      if (lastErr) throw lastErr;
+    });
+  }
+
   /**
    * Atomic exit for all open positions (ISL or TIME exit) — prevents duplicate sell orders
    * if multiple conditions trigger simultaneously.
@@ -571,28 +606,12 @@ export class StrategyEngine {
 
       const purpose = instruction.reason === 'TIME' ? 'TIME_EXIT' : 'STRATEGY_EXIT';
       for (const pos of openPositions) {
-        let lastErr: unknown = null;
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            await this.executionEngine.exitPositionSafely({
-              positionId: pos.id,
-              purpose,
-              reason: instruction.label,
-            });
-            lastErr = null;
-            break;
-          } catch (err) {
-            lastErr = err;
-            if (attempt < 3) {
-              await executionLogger.warn(
-                'STRATEGY_EXIT_RETRY',
-                `Retrying exit (${attempt}/3) for ${pos.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`
-              );
-              await new Promise((r) => setTimeout(r, 1_000));
-            }
-          }
-        }
-        if (lastErr) throw lastErr;
+        await this.exitPositionWithRetry({
+          positionId: pos.id,
+          tradingSymbol: pos.tradingSymbol,
+          purpose,
+          reason: instruction.label,
+        });
       }
 
       this.strategy.markDayCompleted?.(`Day completed via ${instruction.reason}`);
@@ -618,8 +637,10 @@ export class StrategyEngine {
     if (this.isExitingPositions) return;
     this.isExitingPositions = true;
     try {
-      await this.executionEngine.exitPositionSafely({
+      const pos = await prisma.position.findUnique({ where: { id: positionId } });
+      await this.exitPositionWithRetry({
         positionId,
+        tradingSymbol: pos?.tradingSymbol ?? positionId,
         purpose: 'STRATEGY_EXIT',
         reason: instruction.label,
       });
@@ -653,8 +674,9 @@ export class StrategyEngine {
 
     let closedCount = 0;
     for (const pos of openPositions) {
-      await this.executionEngine.exitPositionSafely({
+      await this.exitPositionWithRetry({
         positionId: pos.id,
+        tradingSymbol: pos.tradingSymbol,
         purpose: 'EMERGENCY_EXIT',
         reason: 'EMERGENCY_STOP_TRIGGERED',
       });

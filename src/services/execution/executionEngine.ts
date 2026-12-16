@@ -381,6 +381,7 @@ export class ExecutionEngine {
    *   Trigger = Exact Website SL, Limit = Trigger - ₹5.00
    */
   async ensureExchangeSlCoverage(position: Position, productType = 'M'): Promise<number> {
+    if (this.isExitInProgress()) return 0;
     if (position.status !== 'OPEN' || position.quantity <= 0) return 0;
 
     const existingActiveSlSlices = await prisma.orderSlice.findMany({
@@ -419,6 +420,8 @@ export class ExecutionEngine {
 
     let placedQty = 0;
     for (const slice of slices) {
+      if (this.isExitInProgress()) break;
+
       const dup = await prisma.orderSlice.findUnique({
         where: { idempotencyKey: slice.idempotencyKey },
       });
@@ -598,18 +601,22 @@ export class ExecutionEngine {
    *   4. Otherwise immediately sell ONLY the exact remaining `netqty` in freeze-quantity slices
    *      through the global rate limiter.
    */
+  async withExitLock<T>(fn: () => Promise<T>): Promise<T> {
+    this.activeExitCount += 1;
+    try {
+      return await fn();
+    } finally {
+      this.activeExitCount = Math.max(0, this.activeExitCount - 1);
+    }
+  }
+
   async exitPositionSafely(params: {
     positionId: string;
     purpose: 'MANUAL_EXIT' | 'TIME_EXIT' | 'STRATEGY_EXIT' | 'EMERGENCY_EXIT';
     reason: string;
     productType?: string;
   }): Promise<ExitExecutionResult> {
-    this.activeExitCount += 1;
-    try {
-      return await this.exitPositionSafelyInternal(params);
-    } finally {
-      this.activeExitCount = Math.max(0, this.activeExitCount - 1);
-    }
+    return this.withExitLock(() => this.exitPositionSafelyInternal(params));
   }
 
   private async exitPositionSafelyInternal(params: {
@@ -804,12 +811,30 @@ export class ExecutionEngine {
       }
     }
 
-    // Verify actual exit fill status, fill price, and remaining broker netqty in parallel
-    const [postOrderBook, postTradeBook, postPositionBook] = await Promise.all([
-      this.broker.getOrderBook().catch(() => []),
-      this.broker.getTradeBook().catch(() => []),
-      this.broker.getPositionBook().catch(() => []),
-    ]);
+    // Verify actual exit fill status, fill price, and remaining broker netqty in parallel.
+    // Poll up to 3 checks (250ms apart) if exit orders were accepted and PositionBook hasn't settled to 0 yet.
+    let postOrderBook: Awaited<ReturnType<IBrokerClient['getOrderBook']>> = [];
+    let postTradeBook: Awaited<ReturnType<IBrokerClient['getTradeBook']>> = [];
+    let postPositionBook: Awaited<ReturnType<IBrokerClient['getPositionBook']>> = [];
+    let postBrokerPos: Awaited<ReturnType<IBrokerClient['getPositionBook']>>[number] | undefined;
+    let remainingBrokerNetQty = brokerNetQty;
+
+    const maxVerifyAttempts = exitOrderIds.length > 0 ? 3 : 1;
+    for (let verifyAttempt = 0; verifyAttempt < maxVerifyAttempts; verifyAttempt++) {
+      [postOrderBook, postTradeBook, postPositionBook] = await Promise.all([
+        this.broker.getOrderBook().catch(() => []),
+        this.broker.getTradeBook().catch(() => []),
+        this.broker.getPositionBook().catch(() => []),
+      ]);
+      postBrokerPos = postPositionBook.find(
+        (p) => p.exch === position.exchange && p.tsym === position.tradingSymbol
+      );
+      remainingBrokerNetQty = postBrokerPos ? postBrokerPos.netqty : 0;
+      if (remainingBrokerNetQty <= 0) break;
+      if (verifyAttempt < maxVerifyAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
 
     let filledExitQty = 0;
     let exitValue = d(0);
@@ -844,11 +869,6 @@ export class ExecutionEngine {
         });
       }
     }
-
-    const postBrokerPos = postPositionBook.find(
-      (p) => p.exch === position.exchange && p.tsym === position.tradingSymbol
-    );
-    const remainingBrokerNetQty = postBrokerPos ? postBrokerPos.netqty : 0;
 
     // Never falsely close a position in PostgreSQL if exit was rejected or only partially filled
     if (exitOrderIds.length === 0 || remainingBrokerNetQty > 0) {
