@@ -86,8 +86,13 @@ export interface ExitExecutionResult {
 export class ExecutionEngine {
   private readonly slOffsetPoints: Decimal;
   private exitAttemptCounter = 0;
+  private activeExitCount = 0;
   private onOrderUpdated?: () => void;
   private onPositionUpdated?: () => void;
+
+  isExitInProgress(): boolean {
+    return this.activeExitCount > 0;
+  }
 
   constructor(
     private readonly broker: IBrokerClient,
@@ -594,6 +599,20 @@ export class ExecutionEngine {
    *      through the global rate limiter.
    */
   async exitPositionSafely(params: {
+    positionId: string;
+    purpose: 'MANUAL_EXIT' | 'TIME_EXIT' | 'STRATEGY_EXIT' | 'EMERGENCY_EXIT';
+    reason: string;
+    productType?: string;
+  }): Promise<ExitExecutionResult> {
+    this.activeExitCount += 1;
+    try {
+      return await this.exitPositionSafelyInternal(params);
+    } finally {
+      this.activeExitCount = Math.max(0, this.activeExitCount - 1);
+    }
+  }
+
+  private async exitPositionSafelyInternal(params: {
     positionId: string;
     purpose: 'MANUAL_EXIT' | 'TIME_EXIT' | 'STRATEGY_EXIT' | 'EMERGENCY_EXIT';
     reason: string;

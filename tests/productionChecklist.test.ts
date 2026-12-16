@@ -35,6 +35,7 @@ describe('Production Real-Money Checklist (Checks 3, 5, 8)', () => {
       ]),
     };
 
+    vi.spyOn(prisma.position, 'count').mockResolvedValue(0);
     vi.spyOn(prisma.tradingConfig, 'findUnique').mockResolvedValue({
       id: 1,
       exchange: 'BFO',

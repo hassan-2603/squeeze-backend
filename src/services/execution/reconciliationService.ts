@@ -78,7 +78,19 @@ export class ReconciliationService {
   }
 
   async reconcileNow(): Promise<ReconciliationSummary> {
-    if (this.isRunning) {
+    // CRITICAL: Never race against an active exit (cancelling SL + selling position)!
+    if (this.isRunning || this.executionEngine.isExitInProgress()) {
+      return {
+        ordersSynced: 0,
+        positionsPromoted: 0,
+        positionsClosedByBrokerSl: 0,
+        slDeltaQtyCovered: 0,
+        externalUnmatchedPositions: 0,
+      };
+    }
+
+    const closingCount = await prisma.position.count({ where: { status: 'CLOSING' } });
+    if (closingCount > 0) {
       return {
         ordersSynced: 0,
         positionsPromoted: 0,
@@ -176,9 +188,13 @@ export class ReconciliationService {
           where: {
             exchange: firstSlice.exchange,
             tradingSymbol: firstSlice.tradingSymbol,
-            status: 'OPEN',
+            status: { in: ['OPEN', 'CLOSING'] },
           },
         });
+        if (position?.status === 'CLOSING') {
+          // Position is actively being exited — never promote or place new SL-LMT orders!
+          continue;
+        }
 
         const avgEntry = brokerPos.daybuyavgprc.gt(0)
           ? brokerPos.daybuyavgprc
