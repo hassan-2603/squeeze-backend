@@ -4,7 +4,11 @@ import { d } from '../../utils/decimal.js';
 import { getIstDateString } from '../../utils/clock.js';
 import { IBrokerClient } from '../broker/types.js';
 import { ZebuMarketWsClient } from '../broker/zebuWsClient.js';
-import { ExecutionEngine, mapBrokerStatusToOrderStatus } from './executionEngine.js';
+import {
+  ExecutionEngine,
+  isBrokerOrderPending,
+  mapBrokerStatusToOrderStatus,
+} from './executionEngine.js';
 import { executionLogger } from '../logging/executionLogger.js';
 import { IStrategy } from '../strategy/strategyInterface.js';
 
@@ -272,7 +276,6 @@ export class ReconciliationService {
           position.quantity !== brokerPos.netqty ||
           !d(position.avgEntryPrice).eq(avgEntry)
         ) {
-          const avgChanged = !d(position.avgEntryPrice).eq(avgEntry);
           position = await prisma.position.update({
             where: { id: position.id },
             data: {
@@ -295,11 +298,24 @@ export class ReconciliationService {
             'RECONCILE_SYNC',
             `Updated ${position.tradingSymbol}: totalQty=${brokerPos.netqty} (${Math.floor(brokerPos.netqty / Math.max(1, position.lotSize))} lots), newAvg=₹${avgEntry.toFixed(2)}, newSL=₹${initialSl.toFixed(2)}, newTarget=${targetPrice ? `₹${targetPrice.toFixed(2)}` : '—'}.`
           );
+        }
 
-          // If total average entry changed (e.g. manual buy on MYNT), modify all existing resting SL-LMT orders to the new 50% SL
-          if (avgChanged && !position.breakevenActivated && !this.executionEngine.isExitInProgress()) {
-            await this.executionEngine.syncExistingSlPrices(position, initialSl, orderBook);
-          }
+        const hasPendingBuyForContract = orderBook.some(
+          (o) =>
+            o.exch === position!.exchange &&
+            o.tsym === position!.tradingSymbol &&
+            o.trantype === 'B' &&
+            isBrokerOrderPending(o.status)
+        );
+
+        // Wait until ALL pending BUY orders for this contract are completed before modifying or placing new SL-LMT orders
+        if (hasPendingBuyForContract) {
+          continue;
+        }
+
+        // Sync existing resting SL-LMT prices if any differ from the current exact 50% SL (0 API calls if already matching)
+        if (!position.breakevenActivated && !this.executionEngine.isExitInProgress()) {
+          await this.executionEngine.syncExistingSlPrices(position, initialSl, orderBook);
         }
 
         // Idempotently place ONLY the uncovered delta of exchange-side SL-LMT orders using live broker OrderBook
