@@ -635,21 +635,22 @@ export class ExecutionEngine {
       data: { status: 'CLOSING' },
     });
 
-    // STEP 1: Cancel ALL pending/trigger-pending SELL/SL orders on Zebu MYNT for this contract
+    // STEP 1: Cancel ALL pending/trigger-pending orders (SELL/SL AND any leftover unfilled ENTRY BUY)
+    // on Zebu MYNT for this contract so no stray BUY can fill after exit and no resting SL blocks margin.
     let cancelledSlCount = 0;
     const orderBookBefore = await this.broker.getOrderBook();
-    const pendingSellOrders = orderBookBefore.filter(
+    const pendingContractOrders = orderBookBefore.filter(
       (o) =>
         o.exch === position.exchange &&
         o.tsym === position.tradingSymbol &&
-        o.trantype === 'S' &&
+        (o.trantype === 'S' || o.trantype === 'B') &&
         isBrokerOrderPending(o.status)
     );
 
-    for (const pending of pendingSellOrders) {
+    for (const pending of pendingContractOrders) {
       const cancelResp = await this.broker.cancelOrder(pending.norenordno);
       if (cancelResp.stat === 'Ok') {
-        cancelledSlCount += 1;
+        if (pending.trantype === 'S') cancelledSlCount += 1;
         await prisma.orderSlice.updateMany({
           where: { brokerOrderId: pending.norenordno },
           data: { status: OrderStatus.CANCELLED },
@@ -657,16 +658,16 @@ export class ExecutionEngine {
       }
     }
 
-    // Confirm 0 pending SELL/SL orders remain before sending any exit (up to 3 fast checks)
-    if (pendingSellOrders.length > 0) {
-      let remainingPending: typeof pendingSellOrders = [];
+    // Confirm 0 pending orders remain for this contract before sending any exit (up to 3 fast checks)
+    if (pendingContractOrders.length > 0) {
+      let remainingPending: typeof pendingContractOrders = [];
       for (let check = 0; check < 3; check++) {
         const verifyOrderBook = await this.broker.getOrderBook();
         remainingPending = verifyOrderBook.filter(
           (o) =>
             o.exch === position.exchange &&
             o.tsym === position.tradingSymbol &&
-            o.trantype === 'S' &&
+            (o.trantype === 'S' || o.trantype === 'B') &&
             isBrokerOrderPending(o.status)
         );
         if (remainingPending.length === 0) break;
@@ -684,7 +685,7 @@ export class ExecutionEngine {
           data: { status: 'OPEN' },
         });
         throw new Error(
-          `Aborting exit for ${position.tradingSymbol}: ${remainingPending.length} pending SELL/SL order(s) could not be cancelled.`
+          `Aborting exit for ${position.tradingSymbol}: ${remainingPending.length} pending order(s) could not be cancelled.`
         );
       }
     }
