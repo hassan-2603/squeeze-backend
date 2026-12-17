@@ -1025,20 +1025,27 @@ export class ExecutionEngine {
       );
     }
 
+    // Prefer Zebu MYNT's settled PositionBook daysellavgprc & rpnl (exact real broker P&L across all slices)
     const avgExitPrice =
-      filledExitQty > 0
-        ? exitValue.div(filledExitQty).toDecimalPlaces(4)
-        : postBrokerPos && postBrokerPos.daysellavgprc.gt(0)
-          ? postBrokerPos.daysellavgprc
+      postBrokerPos && postBrokerPos.daysellavgprc.gt(0)
+        ? postBrokerPos.daysellavgprc
+        : filledExitQty > 0
+          ? exitValue.div(filledExitQty).toDecimalPlaces(4)
           : d(position.liveLtp).gt(0)
             ? d(position.liveLtp)
             : d(position.avgEntryPrice);
+
+    const brokerGrossPnl =
+      postBrokerPos && postBrokerPos.daysellqty === position.quantity
+        ? postBrokerPos.rpnl
+        : undefined;
 
     await this.finalizeClosedPosition({
       position,
       exitPrice: avgExitPrice,
       exitReason: params.reason,
       exitOrderIds,
+      brokerGrossPnl,
     });
 
     await executionLogger.order(
@@ -1069,6 +1076,7 @@ export class ExecutionEngine {
     exitPrice: Decimal;
     exitReason: string;
     exitOrderIds?: string[];
+    brokerGrossPnl?: Decimal;
   }): Promise<void> {
     const { position, exitPrice, exitReason } = params;
     const avgEntry = d(position.avgEntryPrice);
@@ -1076,7 +1084,9 @@ export class ExecutionEngine {
 
     const buyTurnover = avgEntry.mul(qty);
     const sellTurnover = exitPrice.mul(qty);
-    const grossPnl = sellTurnover.minus(buyTurnover).toDecimalPlaces(4);
+    const grossPnl = params.brokerGrossPnl
+      ? params.brokerGrossPnl.toDecimalPlaces(4)
+      : sellTurnover.minus(buyTurnover).toDecimalPlaces(4);
 
     const existingOrders = await prisma.orderSlice.findMany({
       where: { positionId: position.id },
@@ -1092,11 +1102,40 @@ export class ExecutionEngine {
             .map((o) => o.brokerOrderId as string);
 
     const executedLegCount = Math.max(2, entryOrderIds.length + Math.max(1, allExitOrderIds.length));
-    const charges = calculateOptionTradeCharges({
+    let charges = calculateOptionTradeCharges({
       buyTurnover,
       sellTurnover,
       orderLegs: executedLegCount,
     });
+
+    // If broker reports real intraday charges via /Limits when completely flat (no other open positions),
+    // reconcile totalCharges to Zebu MYNT's exact live net deduction (rpnl + marginused).
+    try {
+      const [limits, pb] = await Promise.all([
+        this.broker.getLimits().catch(() => null),
+        this.broker.getPositionBook().catch(() => null),
+      ]);
+      const allFlat = pb !== null && pb.every((p) => p.netqty === 0);
+      if (limits && allFlat && limits.marginused.gt(0)) {
+        const realChargesCut = grossPnl.plus(limits.marginused).toDecimalPlaces(4);
+        if (realChargesCut.gt(0)) {
+          const rawBrok = d((limits.raw?.brokerage as string | number | undefined) ?? 0);
+          const brokerage = rawBrok.gt(0) ? rawBrok.toDecimalPlaces(4) : charges.brokerage;
+          const remainingTaxAndExch = Decimal.max(0, realChargesCut.minus(brokerage));
+          const exchangeCharges = Decimal.min(charges.exchangeCharges, remainingTaxAndExch).toDecimalPlaces(4);
+          const taxes = Decimal.max(0, remainingTaxAndExch.minus(exchangeCharges)).toDecimalPlaces(4);
+          charges = {
+            brokerage,
+            exchangeCharges,
+            taxes,
+            totalCharges: realChargesCut,
+          };
+        }
+      }
+    } catch {
+      // Fall back to exact statutory estimate if /Limits is unavailable
+    }
+
     const netPnl = grossPnl.minus(charges.totalCharges).toDecimalPlaces(4);
     const exitTime = new Date();
 
