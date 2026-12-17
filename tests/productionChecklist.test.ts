@@ -253,4 +253,102 @@ describe('Production Real-Money Checklist (Checks 3, 5, 8)', () => {
     expect(engine.isExitInProgress()).toBe(false);
     expect(placeOrder).not.toHaveBeenCalled();
   });
+
+  it('Pending-BUY SL guard: places ZERO SL-LMT orders while any BUY order is OPEN/PARTIAL, then places 100% SL once all BUYs are COMPLETE', async () => {
+    const placeOrder = vi.fn().mockResolvedValue({ stat: 'Ok', norenordno: 'SL_AFTER_BUYS_DONE' });
+    const mockBroker: Partial<IBrokerClient> = { placeOrder };
+
+    vi.spyOn(prisma.orderSlice, 'findUnique').mockResolvedValue(null);
+    vi.spyOn(prisma.orderSlice, 'create').mockResolvedValue({ id: 'sl-row-1' } as never);
+    vi.spyOn(prisma.orderSlice, 'update').mockResolvedValue({ id: 'sl-row-1' } as never);
+    vi.spyOn(prisma.executionLog, 'create').mockResolvedValue({
+      id: 'log-sl',
+      level: 'RISK',
+      category: 'EXCHANGE_SL',
+      message: '',
+      metadata: null,
+      createdAt: new Date(),
+    } as never);
+
+    const engine = new ExecutionEngine(mockBroker as IBrokerClient);
+    const fakePos = {
+      id: 'pos-wait-buy',
+      sessionId: 'sess-wait',
+      tradingDate: '2026-12-18',
+      exchange: 'BFO',
+      token: '822640',
+      tradingSymbol: 'SENSEX26D1783400CE',
+      strikePrice: '83400.00',
+      optionType: 'CE',
+      expiryDate: '17-DEC-2026',
+      strikeRole: 'ATM',
+      lotSize: 20,
+      tickSize: '0.0500',
+      freezeQty: 1000,
+      requestedLots: 100,
+      filledLots: 50,
+      quantity: 1000,
+      avgEntryPrice: '150.0000',
+      liveLtp: '152.0000',
+      initialSlPrice: '75.0000',
+      activeSlPrice: '75.0000',
+      targetPrice: '300.0000',
+      breakevenTriggerPrice: null,
+      breakevenActivated: false,
+      unrealizedPnl: '2000.0000',
+      status: 'OPEN',
+      openedAt: new Date(),
+      closedAt: null,
+      exitPrice: null,
+      exitReason: null,
+    } as never;
+
+    // 1. One BUY slice COMPLETE, one BUY slice still OPEN -> MUST NOT place any SL-LMT!
+    const obWithPendingBuy = [
+      {
+        norenordno: 'B1',
+        exch: 'BFO',
+        tsym: 'SENSEX26D1783400CE',
+        trantype: 'B' as const,
+        prctyp: 'LMT',
+        prd: 'M',
+        qty: 1000,
+        fillshares: 1000,
+        prc: d('150'),
+        avgprc: d('150'),
+        status: 'COMPLETE',
+      },
+      {
+        norenordno: 'B2',
+        exch: 'BFO',
+        tsym: 'SENSEX26D1783400CE',
+        trantype: 'B' as const,
+        prctyp: 'LMT',
+        prd: 'M',
+        qty: 1000,
+        fillshares: 0,
+        prc: d('150'),
+        avgprc: d('0'),
+        status: 'OPEN',
+      },
+    ];
+    const placedWhilePending = await engine.ensureExchangeSlCoverage(fakePos, 'M', obWithPendingBuy);
+    expect(placedWhilePending).toBe(0);
+    expect(placeOrder).not.toHaveBeenCalled();
+
+    // 2. All BUY slices COMPLETE -> MUST immediately place SL-LMT for 100% of quantity!
+    const obAllComplete = obWithPendingBuy.map((o) => ({ ...o, status: 'COMPLETE', fillshares: 1000 }));
+    const placedAfterComplete = await engine.ensureExchangeSlCoverage(fakePos, 'M', obAllComplete);
+    expect(placedAfterComplete).toBe(1000);
+    expect(placeOrder).toHaveBeenCalledTimes(1);
+    expect(placeOrder).toHaveBeenCalledWith(
+      expect.objectContaining({
+        side: 'S',
+        orderType: 'SL-LMT',
+        quantity: 1000,
+        triggerPrice: '75.00',
+        price: '70.00',
+      })
+    );
+  });
 });

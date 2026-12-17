@@ -64,7 +64,28 @@ export function mapBrokerStatusToOrderStatus(brokerStatus: string): OrderStatus 
 
 export function isBrokerOrderPending(brokerStatus: string): boolean {
   const s = brokerStatus.trim().toUpperCase();
-  return s === 'OPEN' || s === 'PENDING' || s === 'TRIGGER_PENDING' || s === 'TRIGGER PENDING';
+  return (
+    s === 'OPEN' ||
+    s === 'PENDING' ||
+    s === 'TRIGGER_PENDING' ||
+    s === 'TRIGGER PENDING' ||
+    s === 'PARTIAL' ||
+    s === 'PARTIALLY_FILLED'
+  );
+}
+
+export function hasPendingBuyOrdersForContract(
+  orderBook: ZebuOrderBookEntry[],
+  exchange: string,
+  tradingSymbol: string
+): boolean {
+  return orderBook.some(
+    (o) =>
+      o.exch === exchange &&
+      o.tsym === tradingSymbol &&
+      o.trantype === 'B' &&
+      isBrokerOrderPending(o.status)
+  );
 }
 
 export interface EntryExecutionResult {
@@ -388,8 +409,16 @@ export class ExecutionEngine {
 
       positionsCreated.push(position);
 
-      // Immediately place freeze-sliced exchange-side SL-LMT orders on Zebu MYNT for 100% of filled qty
-      await this.ensureExchangeSlCoverage(position, productType);
+      // Strict rule: place MYNT SL-LMT immediately ONLY if ALL BUY orders for this contract are completed.
+      // If any BUY order is still OPEN/PENDING/PARTIAL, wait for reconciliation to place SL-LMT once 0 pending BUYs remain.
+      if (hasPendingBuyOrdersForContract(orderBook, leg.exchange, leg.tradingSymbol)) {
+        await executionLogger.risk(
+          'EXCHANGE_SL_DEFERRED',
+          `Deferring MYNT SL-LMT for ${position.tradingSymbol}: pending BUY orders still open. Will place SL for full quantity once all BUY orders complete.`
+        );
+      } else {
+        await this.ensureExchangeSlCoverage(position, productType, orderBook);
+      }
     }
 
     this.onOrderUpdated?.();
@@ -412,6 +441,12 @@ export class ExecutionEngine {
   ): Promise<number> {
     if (this.isExitInProgress()) return 0;
     if (position.status !== 'OPEN' || position.quantity <= 0) return 0;
+    if (
+      brokerOrderBook &&
+      hasPendingBuyOrdersForContract(brokerOrderBook, position.exchange, position.tradingSymbol)
+    ) {
+      return 0;
+    }
 
     let coveredQty = 0;
     if (brokerOrderBook) {

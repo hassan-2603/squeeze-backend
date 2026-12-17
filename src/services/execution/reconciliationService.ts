@@ -6,7 +6,7 @@ import { IBrokerClient } from '../broker/types.js';
 import { ZebuMarketWsClient } from '../broker/zebuWsClient.js';
 import {
   ExecutionEngine,
-  isBrokerOrderPending,
+  hasPendingBuyOrdersForContract,
   mapBrokerStatusToOrderStatus,
 } from './executionEngine.js';
 import { executionLogger } from '../logging/executionLogger.js';
@@ -300,16 +300,9 @@ export class ReconciliationService {
           );
         }
 
-        const hasPendingBuyForContract = orderBook.some(
-          (o) =>
-            o.exch === position!.exchange &&
-            o.tsym === position!.tradingSymbol &&
-            o.trantype === 'B' &&
-            isBrokerOrderPending(o.status)
-        );
-
-        // Wait until ALL pending BUY orders for this contract are completed before modifying or placing new SL-LMT orders
-        if (hasPendingBuyForContract) {
+        // Strict rule: wait until ALL pending/open/partial BUY orders for this contract are completed
+        // before modifying or placing any MYNT SL-LMT orders
+        if (hasPendingBuyOrdersForContract(orderBook, position.exchange, position.tradingSymbol)) {
           continue;
         }
 
