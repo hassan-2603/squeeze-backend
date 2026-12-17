@@ -78,8 +78,12 @@ export class ReconciliationService {
   }
 
   async reconcileNow(): Promise<ReconciliationSummary> {
-    // CRITICAL: Never race against an active exit (cancelling SL + selling position)!
-    if (this.isRunning || this.executionEngine.isExitInProgress()) {
+    // CRITICAL: Never race against an active multi-slice entry OR active exit!
+    if (
+      this.isRunning ||
+      this.executionEngine.isEntryInProgress() ||
+      this.executionEngine.isExitInProgress()
+    ) {
       return {
         ordersSynced: 0,
         positionsPromoted: 0,
@@ -268,6 +272,7 @@ export class ReconciliationService {
           position.quantity !== brokerPos.netqty ||
           !d(position.avgEntryPrice).eq(avgEntry)
         ) {
+          const avgChanged = !d(position.avgEntryPrice).eq(avgEntry);
           position = await prisma.position.update({
             where: { id: position.id },
             data: {
@@ -278,17 +283,32 @@ export class ReconciliationService {
               activeSlPrice: position.breakevenActivated
                 ? position.activeSlPrice
                 : initialSl.toFixed(4),
+              targetPrice: targetPrice ? targetPrice.toFixed(4) : null,
               breakevenTriggerPrice: breakevenTrigger ? breakevenTrigger.toFixed(4) : null,
               liveLtp: liveLtp.toFixed(4),
               unrealizedPnl: liveLtp.minus(avgEntry).mul(brokerPos.netqty).toFixed(4),
             },
           });
           summary.positionsPromoted += 1;
+
+          await executionLogger.risk(
+            'RECONCILE_SYNC',
+            `Updated ${position.tradingSymbol}: totalQty=${brokerPos.netqty} (${Math.floor(brokerPos.netqty / Math.max(1, position.lotSize))} lots), newAvg=₹${avgEntry.toFixed(2)}, newSL=₹${initialSl.toFixed(2)}, newTarget=${targetPrice ? `₹${targetPrice.toFixed(2)}` : '—'}.`
+          );
+
+          // If total average entry changed (e.g. manual buy on MYNT), modify all existing resting SL-LMT orders to the new 50% SL
+          if (avgChanged && !position.breakevenActivated && !this.executionEngine.isExitInProgress()) {
+            await this.executionEngine.syncExistingSlPrices(position, initialSl, orderBook);
+          }
         }
 
-        // Idempotently place ONLY the uncovered delta of exchange-side SL-LMT orders
+        // Idempotently place ONLY the uncovered delta of exchange-side SL-LMT orders using live broker OrderBook
         if (this.executionEngine.isExitInProgress()) continue;
-        const deltaCovered = await this.executionEngine.ensureExchangeSlCoverage(position);
+        const deltaCovered = await this.executionEngine.ensureExchangeSlCoverage(
+          position,
+          'M',
+          orderBook
+        );
         summary.slDeltaQtyCovered += deltaCovered;
       }
 

@@ -8,7 +8,7 @@ import {
   roundToTick,
 } from '../../utils/decimal.js';
 import { getIstDateString } from '../../utils/clock.js';
-import { IBrokerClient } from '../broker/types.js';
+import { IBrokerClient, ZebuOrderBookEntry } from '../broker/types.js';
 import { executionLogger } from '../logging/executionLogger.js';
 import { StrikeAllocationLeg } from '../allocation/capitalAllocator.js';
 import { sliceQuantityByFreezeLimit } from './freezeSlicer.js';
@@ -86,9 +86,15 @@ export interface ExitExecutionResult {
 export class ExecutionEngine {
   private readonly slOffsetPoints: Decimal;
   private exitAttemptCounter = 0;
+  private slAttemptCounter = 0;
+  private activeEntryCount = 0;
   private activeExitCount = 0;
   private onOrderUpdated?: () => void;
   private onPositionUpdated?: () => void;
+
+  isEntryInProgress(): boolean {
+    return this.activeEntryCount > 0;
+  }
 
   isExitInProgress(): boolean {
     return this.activeExitCount > 0;
@@ -118,6 +124,25 @@ export class ExecutionEngine {
    * fills in parallel via OrderBook + TradeBook.
    */
   async executeMultiStrikeEntry(params: {
+    sessionId: string;
+    signalId: string;
+    legs: StrikeAllocationLeg[];
+    computeInitialSl: (avgEntryPrice: Decimal) => {
+      initialSl: Decimal;
+      targetPrice?: Decimal;
+      breakevenTrigger?: Decimal;
+    };
+    productType?: string;
+  }): Promise<EntryExecutionResult> {
+    this.activeEntryCount += 1;
+    try {
+      return await this.executeMultiStrikeEntryInternal(params);
+    } finally {
+      this.activeEntryCount = Math.max(0, this.activeEntryCount - 1);
+    }
+  }
+
+  private async executeMultiStrikeEntryInternal(params: {
     sessionId: string;
     signalId: string;
     legs: StrikeAllocationLeg[];
@@ -380,23 +405,41 @@ export class ExecutionEngine {
    * Uses Initial SL inner 5-point offset:
    *   Trigger = Exact Website SL, Limit = Trigger - ₹5.00
    */
-  async ensureExchangeSlCoverage(position: Position, productType = 'M'): Promise<number> {
+  async ensureExchangeSlCoverage(
+    position: Position,
+    productType = 'M',
+    brokerOrderBook?: ZebuOrderBookEntry[]
+  ): Promise<number> {
     if (this.isExitInProgress()) return 0;
     if (position.status !== 'OPEN' || position.quantity <= 0) return 0;
 
-    const existingActiveSlSlices = await prisma.orderSlice.findMany({
-      where: {
-        positionId: position.id,
-        side: OrderSide.SELL,
-        orderType: OrderType.SL_LMT,
-        status: { in: [OrderStatus.QUEUED, OrderStatus.SUBMITTED, OrderStatus.OPEN, OrderStatus.TRIGGER_PENDING] },
-      },
-    });
+    let coveredQty = 0;
+    if (brokerOrderBook) {
+      coveredQty = brokerOrderBook
+        .filter(
+          (o) =>
+            o.exch === position.exchange &&
+            o.tsym === position.tradingSymbol &&
+            o.trantype === 'S' &&
+            o.prctyp.toUpperCase().startsWith('SL') &&
+            isBrokerOrderPending(o.status)
+        )
+        .reduce((sum, o) => sum + Math.max(0, o.qty - o.fillshares), 0);
+    } else {
+      const existingActiveSlSlices = await prisma.orderSlice.findMany({
+        where: {
+          positionId: position.id,
+          side: OrderSide.SELL,
+          orderType: OrderType.SL_LMT,
+          status: { in: [OrderStatus.QUEUED, OrderStatus.SUBMITTED, OrderStatus.OPEN, OrderStatus.TRIGGER_PENDING] },
+        },
+      });
+      coveredQty = existingActiveSlSlices.reduce(
+        (sum, o) => sum + Math.max(0, o.requestedQty - o.filledQty),
+        0
+      );
+    }
 
-    const coveredQty = existingActiveSlSlices.reduce(
-      (sum, o) => sum + Math.max(0, o.requestedQty - o.filledQty),
-      0
-    );
     const uncoveredDelta = position.quantity - coveredQty;
     if (uncoveredDelta <= 0) return 0;
 
@@ -410,12 +453,16 @@ export class ExecutionEngine {
       ? OrderPurpose.BREAKEVEN_SL
       : OrderPurpose.INITIAL_SL;
 
+    const baseIdempotencyKey = brokerOrderBook
+      ? `SL:${position.id}:b${coveredQty}:d${uncoveredDelta}:a${++this.slAttemptCounter}`
+      : `SL:${position.id}:cov${coveredQty}:delta${uncoveredDelta}`;
+
     const slices = sliceQuantityByFreezeLimit({
       totalQuantity: uncoveredDelta,
       lotSize: position.lotSize,
       freezeQty: position.freezeQty,
       exchange: position.exchange,
-      baseIdempotencyKey: `SL:${position.id}:cov${coveredQty}:delta${uncoveredDelta}`,
+      baseIdempotencyKey,
     });
 
     let placedQty = 0;
@@ -499,6 +546,91 @@ export class ExecutionEngine {
 
     this.onOrderUpdated?.();
     return placedQty;
+  }
+
+  /**
+   * Modifies all existing resting MYNT `SL-LMT` orders for a position when the weighted
+   * average entry price changes (e.g., after a manual buy on MYNT/Zebu or delayed fill)
+   * so 100% of resting SL orders match the exact new 50% SL.
+   */
+  async syncExistingSlPrices(
+    position: Position,
+    newExactSl: Decimal,
+    brokerOrderBook?: ZebuOrderBookEntry[]
+  ): Promise<number> {
+    if (this.isExitInProgress()) return 0;
+    if (position.status !== 'OPEN' || position.quantity <= 0) return 0;
+
+    const tickSize = d(position.tickSize, '0.05');
+    const { triggerPrice, limitPrice } = computeInitialSlPrices(
+      newExactSl,
+      tickSize,
+      this.slOffsetPoints
+    );
+
+    const ob = brokerOrderBook ?? (await this.broker.getOrderBook());
+    const restingSlOrders = ob.filter(
+      (o) =>
+        o.exch === position.exchange &&
+        o.tsym === position.tradingSymbol &&
+        o.trantype === 'S' &&
+        o.prctyp.toUpperCase().startsWith('SL') &&
+        isBrokerOrderPending(o.status)
+    );
+
+    let modifiedCount = 0;
+    for (const order of restingSlOrders) {
+      if (this.isExitInProgress()) break;
+      const remainingQty = Math.max(0, order.qty - order.fillshares);
+      if (remainingQty <= 0) continue;
+
+      const curTrig = order.trgprc ?? d(0);
+      const curLim = order.prc;
+      if (curTrig.eq(triggerPrice) && curLim.eq(limitPrice)) continue;
+
+      try {
+        const resp = await this.broker.modifyOrder({
+          orderNumber: order.norenordno,
+          exchange: position.exchange,
+          tradingSymbol: position.tradingSymbol,
+          quantity: remainingQty,
+          orderType: 'SL-LMT',
+          price: limitPrice.toFixed(2),
+          triggerPrice: triggerPrice.toFixed(2),
+        });
+
+        if (resp.stat === 'Ok') {
+          modifiedCount += 1;
+          await prisma.orderSlice.updateMany({
+            where: { brokerOrderId: order.norenordno },
+            data: {
+              triggerPrice: triggerPrice.toFixed(4),
+              limitPrice: limitPrice.toFixed(4),
+            },
+          });
+        } else {
+          await executionLogger.warn(
+            'EXCHANGE_SL',
+            `ModifyOrder rejected while syncing SL #${order.norenordno}: ${resp.emsg ?? 'Unknown'}`
+          );
+        }
+      } catch (err) {
+        await executionLogger.error(
+          'EXCHANGE_SL',
+          `ModifyOrder error while syncing SL #${order.norenordno}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    if (modifiedCount > 0) {
+      await executionLogger.risk(
+        'EXCHANGE_SL',
+        `Synced ${modifiedCount} existing MYNT SL-LMT slice(s) for ${position.tradingSymbol} -> Trigger=₹${triggerPrice.toFixed(2)}, Limit=₹${limitPrice.toFixed(2)}`
+      );
+      this.onOrderUpdated?.();
+    }
+
+    return modifiedCount;
   }
 
   /**
