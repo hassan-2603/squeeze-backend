@@ -179,11 +179,12 @@ export function createApiRouter(deps: ApiDependencies): Router {
         },
         kpis: {
           indexLtp: indexTick ? indexTick.ltp.toFixed(2) : null,
-          openingReference: strategyState.openingReference
-            ? strategyState.openingReference.toFixed(2)
-            : todaySession?.openingReference
+          openingReference:
+            todaySession?.openingReference && d(todaySession.openingReference).gt(0)
               ? d(todaySession.openingReference).toFixed(2)
-              : null,
+              : strategyState.openingReference
+                ? strategyState.openingReference.toFixed(2)
+                : null,
           strategyTriggers: strategyState.triggerSummary,
           strategyStatus: strategyState.status,
           positionCount: serializedPositions.length,
