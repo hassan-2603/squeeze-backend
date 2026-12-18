@@ -179,27 +179,6 @@ export class StrategyEngine {
     const clock = getIstClock();
     const outcome = this.strategy.onCandleClose(candle, clock);
 
-    // Sync official BSE exchange open price (GetQuotes.open) into TradingSession.openingReference once market opens
-    if (clock.minutesFromMidnight >= 9 * 60 + 15) {
-      try {
-        const session = await prisma.tradingSession.findUnique({
-          where: { tradingDate: candle.tradingDate },
-          select: { id: true, openingReference: true },
-        });
-        if (session && (!session.openingReference || d(session.openingReference).lte(0))) {
-          const q = await this.broker.getQuotes(candle.exchange, candle.token).catch(() => null);
-          if (q?.open && q.open.gt(0)) {
-            await prisma.tradingSession.update({
-              where: { id: session.id },
-              data: { openingReference: q.open.toFixed(4) },
-            });
-          }
-        }
-      } catch {
-        // Non-fatal display sync
-      }
-    }
-
     // Persist signal & frozen squeeze range BEFORE submitting any broker order!
     if (outcome.signal) {
       const session = await this.ensureTodaySession();
