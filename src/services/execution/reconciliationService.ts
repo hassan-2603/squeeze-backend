@@ -301,8 +301,18 @@ export class ReconciliationService {
         }
 
         // Strict rule: wait until ALL pending/open/partial BUY orders for this contract are completed
-        // before modifying or placing any MYNT SL-LMT orders
-        if (hasPendingBuyOrdersForContract(orderBook, position.exchange, position.tradingSymbol)) {
+        // before activating SL (both exchange SL-LMT and software backup SL)
+        const hasPendingBuy = hasPendingBuyOrdersForContract(
+          orderBook,
+          position.exchange,
+          position.tradingSymbol
+        );
+        this.executionEngine.setContractPendingBuy(
+          position.exchange,
+          position.tradingSymbol,
+          hasPendingBuy
+        );
+        if (hasPendingBuy) {
           continue;
         }
 

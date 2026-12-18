@@ -250,8 +250,13 @@ export class StrategyEngine {
       const unrealized = tick.ltp.minus(avgEntry).mul(pos.quantity).toDecimalPlaces(4);
 
       // 1. Backup Option Stop-Loss check (immediate exit before any DB write)
+      // Strict rule: SL does NOT apply while any pending BUY quantity for this contract is still unbought
+      const hasPendingBuy = this.executionEngine.hasPendingBuyForContract(
+        pos.exchange,
+        pos.tradingSymbol
+      );
       const activeSl = d(pos.activeSlPrice);
-      if (activeSl.gt(0) && tick.ltp.lte(activeSl)) {
+      if (!hasPendingBuy && activeSl.gt(0) && tick.ltp.lte(activeSl)) {
         await this.executeAtomicPositionExit(pos.id, {
           reason: 'SL',
           label: `OPTION_SL_50PCT_TRIGGERED (LTP ₹${tick.ltp.toFixed(2)} ≤ SL ₹${activeSl.toFixed(2)})`,

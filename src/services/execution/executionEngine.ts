@@ -110,8 +110,19 @@ export class ExecutionEngine {
   private slAttemptCounter = 0;
   private activeEntryCount = 0;
   private activeExitCount = 0;
+  private pendingBuyContracts = new Set<string>();
   private onOrderUpdated?: () => void;
   private onPositionUpdated?: () => void;
+
+  setContractPendingBuy(exchange: string, tradingSymbol: string, hasPending: boolean): void {
+    const key = `${exchange}|${tradingSymbol}`;
+    if (hasPending) this.pendingBuyContracts.add(key);
+    else this.pendingBuyContracts.delete(key);
+  }
+
+  hasPendingBuyForContract(exchange: string, tradingSymbol: string): boolean {
+    return this.pendingBuyContracts.has(`${exchange}|${tradingSymbol}`);
+  }
 
   isEntryInProgress(): boolean {
     return this.activeEntryCount > 0;
@@ -410,11 +421,13 @@ export class ExecutionEngine {
       positionsCreated.push(position);
 
       // Strict rule: place MYNT SL-LMT immediately ONLY if ALL BUY orders for this contract are completed.
-      // If any BUY order is still OPEN/PENDING/PARTIAL, wait for reconciliation to place SL-LMT once 0 pending BUYs remain.
-      if (hasPendingBuyOrdersForContract(orderBook, leg.exchange, leg.tradingSymbol)) {
+      // If any BUY order is still OPEN/PENDING/PARTIAL, defer both exchange SL-LMT and software SL until 0 pending BUYs remain.
+      const hasPendingBuy = hasPendingBuyOrdersForContract(orderBook, leg.exchange, leg.tradingSymbol);
+      this.setContractPendingBuy(leg.exchange, leg.tradingSymbol, hasPendingBuy);
+      if (hasPendingBuy) {
         await executionLogger.risk(
           'EXCHANGE_SL_DEFERRED',
-          `Deferring MYNT SL-LMT for ${position.tradingSymbol}: pending BUY orders still open. Will place SL for full quantity once all BUY orders complete.`
+          `Deferring SL for ${position.tradingSymbol}: pending BUY orders still open. SL will activate once all pending BUY quantity is bought.`
         );
       } else {
         await this.ensureExchangeSlCoverage(position, productType, orderBook);
@@ -856,6 +869,7 @@ export class ExecutionEngine {
         );
       }
     }
+    this.setContractPendingBuy(position.exchange, position.tradingSymbol, false);
 
     // STEP 2: Read live Zebu PositionBook `netqty`
     const positionBook = await this.broker.getPositionBook();
