@@ -49,7 +49,7 @@ const reconciliationService = new ReconciliationService(
   zebuClient,
   zebuWsClient,
   executionEngine,
-  () => strategyEngine.getStrategy()
+  (strategyId) => strategyEngine.getStrategy(strategyId)
 );
 
 const broadcastState = () => {
@@ -70,7 +70,7 @@ reconciliationService.setOnReconciled(() => {
   realtimeWsHub.broadcast({ type: 'POSITIONS_UPDATE', payload: { ts: Date.now() } });
 });
 
-// Self-healing 1-minute SENSEX candle backfill from Zebu TPSeries on NorenWSTP connect/reconnect
+// Self-healing 1-minute SENSEX (BSE|1) & NIFTY (NSE|26000) candle backfill from Zebu TPSeries on NorenWSTP connect/reconnect
 async function backfillTodayIndexCandles(): Promise<void> {
   if (!zebuClient.isAuthenticated()) return;
   try {
@@ -80,71 +80,89 @@ async function backfillTodayIndexCandles(): Promise<void> {
     const [y, m, day] = today.split('-').map(Number);
     const startSec = Math.floor(Date.UTC(y, m - 1, day, 3, 45, 0) / 1000);
     const endSec = Math.floor(Date.now() / 1000);
-    if (endSec <= startSec) return;
 
-    const bars = await zebuClient.getTimePriceSeries({
-      exchange: config.underlyingExchange,
-      token: config.underlyingToken,
-      startEpochSec: startSec,
-      endEpochSec: endSec,
-      intervalMinutes: 1,
-    });
-    if (bars.length === 0) return;
+    const targets = [
+      { exchange: config.underlyingExchange, token: config.underlyingToken, symbol: config.underlyingSymbol },
+      { exchange: 'NSE', token: '26000', symbol: 'NIFTY' },
+    ];
 
-    const completedCutoff = Math.floor(Date.now() / 60_000) * 60;
-    const completedBars = bars.filter((b) => b.bucketTime < completedCutoff);
+    if (endSec > startSec) {
+      const completedCutoff = Math.floor(Date.now() / 60_000) * 60;
+      for (const tgt of targets) {
+        try {
+          const bars = await zebuClient.getTimePriceSeries({
+            exchange: tgt.exchange,
+            token: tgt.token,
+            startEpochSec: startSec,
+            endEpochSec: endSec,
+            intervalMinutes: 1,
+          });
+          if (bars.length === 0) continue;
 
-    for (const b of completedBars) {
-      await prisma.candle
-        .upsert({
-          where: {
-            exchange_token_bucketTime: {
-              exchange: config.underlyingExchange,
-              token: config.underlyingToken,
+          const completedBars = bars.filter((b) => b.bucketTime < completedCutoff);
+          for (const b of completedBars) {
+            await prisma.candle
+              .upsert({
+                where: {
+                  exchange_token_bucketTime: {
+                    exchange: tgt.exchange,
+                    token: tgt.token,
+                    bucketTime: b.bucketTime,
+                  },
+                },
+                update: {
+                  open: b.open.toFixed(4),
+                  high: b.high.toFixed(4),
+                  low: b.low.toFixed(4),
+                  close: b.close.toFixed(4),
+                  volume: BigInt(Math.max(0, Math.floor(b.volume))),
+                },
+                create: {
+                  exchange: tgt.exchange,
+                  token: tgt.token,
+                  symbol: tgt.symbol,
+                  tradingDate: today,
+                  bucketTime: b.bucketTime,
+                  open: b.open.toFixed(4),
+                  high: b.high.toFixed(4),
+                  low: b.low.toFixed(4),
+                  close: b.close.toFixed(4),
+                  volume: BigInt(Math.max(0, Math.floor(b.volume))),
+                },
+              })
+              .catch(() => null);
+          }
+
+          if (completedBars.length > 0) {
+            const mapped = completedBars.map((b) => ({
+              exchange: tgt.exchange,
+              token: tgt.token,
+              symbol: tgt.symbol,
+              tradingDate: today,
               bucketTime: b.bucketTime,
-            },
-          },
-          update: {
-            open: b.open.toFixed(4),
-            high: b.high.toFixed(4),
-            low: b.low.toFixed(4),
-            close: b.close.toFixed(4),
-            volume: BigInt(Math.max(0, Math.floor(b.volume))),
-          },
-          create: {
-            exchange: config.underlyingExchange,
-            token: config.underlyingToken,
-            symbol: config.underlyingSymbol,
-            tradingDate: today,
-            bucketTime: b.bucketTime,
-            open: b.open.toFixed(4),
-            high: b.high.toFixed(4),
-            low: b.low.toFixed(4),
-            close: b.close.toFixed(4),
-            volume: BigInt(Math.max(0, Math.floor(b.volume))),
-          },
-        })
-        .catch(() => null);
+              open: b.open,
+              high: b.high,
+              low: b.low,
+              close: b.close,
+              volume: b.volume,
+            }));
+            if (tgt.exchange === 'BSE' && tgt.token === '1') {
+              const activeStrat = strategyEngine.getStrategy();
+              if (activeStrat instanceof SensexSqueezeEverydayStrategy) {
+                activeStrat.hydrateHistoricalCandles(today, mapped);
+              }
+            } else if (tgt.exchange === 'NSE' && tgt.token === '26000') {
+              strategyEngine.getNiftyStrategy().hydrateHistoricalCandles(today, mapped);
+            }
+          }
+        } catch {
+          // Non-fatal per-index backfill
+        }
+      }
     }
 
-    const activeStrat = strategyEngine.getStrategy();
-    if (activeStrat instanceof SensexSqueezeEverydayStrategy && completedBars.length > 0) {
-      activeStrat.hydrateHistoricalCandles(
-        today,
-        completedBars.map((b) => ({
-          exchange: config.underlyingExchange,
-          token: config.underlyingToken,
-          symbol: config.underlyingSymbol,
-          tradingDate: today,
-          bucketTime: b.bucketTime,
-          open: b.open,
-          high: b.high,
-          low: b.low,
-          close: b.close,
-          volume: b.volume,
-        }))
-      );
-    }
+    // Refresh SENSEX expiry-day status and yesterday's High/Low for SENSEX_EXPIRY
+    await strategyEngine.refreshExpiryAndPrevDayContext();
   } catch {
     // Non-fatal if outside market hours or TPSeries unavailable
   }
@@ -168,6 +186,9 @@ zebuWsClient.on('candle_update', (candle: CandleBar) => {
   realtimeWsHub.broadcast({
     type: 'CANDLE_UPDATE',
     payload: {
+      exchange: candle.exchange,
+      token: candle.token,
+      symbol: candle.symbol,
       time: candle.bucketTime,
       open: Number(candle.open.toFixed(2)),
       high: Number(candle.high.toFixed(2)),
@@ -182,6 +203,9 @@ zebuWsClient.on('candle_close', (candle: CandleBar) => {
   realtimeWsHub.broadcast({
     type: 'CANDLE_CLOSE',
     payload: {
+      exchange: candle.exchange,
+      token: candle.token,
+      symbol: candle.symbol,
       time: candle.bucketTime,
       open: Number(candle.open.toFixed(2)),
       high: Number(candle.high.toFixed(2)),

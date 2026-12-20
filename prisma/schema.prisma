@@ -135,6 +135,7 @@ model TradingConfig {
   entriesEnabled        Boolean        @default(false)
   sessionLocked         Boolean        @default(false)
   strategyConfirmations Json           @default("{}")
+  strategyConfigs       Json           @default("{}")
   updatedAt             DateTime       @updatedAt
 }
 
@@ -169,6 +170,7 @@ model TradingSession {
 
 model Position {
   id                    String         @id @default(cuid())
+  strategyId            String         @default("SENSEX_SQUEEZE")
   sessionId             String
   session               TradingSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
   tradingDate           String
@@ -210,11 +212,13 @@ model Position {
   trades TradeRecord[]
 
   @@index([tradingDate, status])
+  @@index([strategyId, tradingDate, status])
   @@index([exchange, token, status])
 }
 
 model OrderSlice {
   id              String          @id @default(cuid())
+  strategyId      String          @default("SENSEX_SQUEEZE")
   idempotencyKey  String          @unique
   sessionId       String?
   session         TradingSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
@@ -246,6 +250,7 @@ model OrderSlice {
 
 model TradeRecord {
   id              String         @id @default(cuid())
+  strategyId      String         @default("SENSEX_SQUEEZE")
   sessionId       String
   session         TradingSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
   positionId      String?

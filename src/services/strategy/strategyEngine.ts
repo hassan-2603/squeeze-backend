@@ -16,11 +16,20 @@ import { ExecutionEngine } from '../execution/executionEngine.js';
 import { executionLogger } from '../logging/executionLogger.js';
 import { IStrategy, StrategyExitInstruction, StrategySignal } from './strategyInterface.js';
 import { SensexSqueezeEverydayStrategy } from './sensexSqueezeEverydayStrategy.js';
+import { SensexExpiryIntradayStrategy } from './sensexExpiryIntradayStrategy.js';
+import { NiftyIntradayStrategy } from './niftyIntradayStrategy.js';
+import {
+  extractStrategyConfigs,
+  ManagedStrategyId,
+  STRATEGY_META,
+} from './strategyConfigHelper.js';
 
 export class StrategyEngine {
   private strategy: IStrategy;
+  private expiryStrategy: SensexExpiryIntradayStrategy;
+  private niftyStrategy: NiftyIntradayStrategy;
   private clockTimer: NodeJS.Timeout | null = null;
-  private isProcessingSignal = false;
+  private processingSignals = new Set<ManagedStrategyId>();
   private isExitingPositions = false;
   private onStateChanged?: () => void;
 
@@ -37,6 +46,8 @@ export class StrategyEngine {
     strategy?: IStrategy
   ) {
     this.strategy = strategy ?? new SensexSqueezeEverydayStrategy();
+    this.expiryStrategy = new SensexExpiryIntradayStrategy();
+    this.niftyStrategy = new NiftyIntradayStrategy();
   }
 
   invalidateConfigCache(): void {
@@ -61,8 +72,133 @@ export class StrategyEngine {
     this.onStateChanged?.();
   }
 
-  getStrategy(): IStrategy {
+  getStrategy(strategyId?: string): IStrategy {
+    if (strategyId === 'SENSEX_EXPIRY') return this.expiryStrategy;
+    if (strategyId === 'NIFTY_INTRADAY') return this.niftyStrategy;
     return this.strategy;
+  }
+
+  getExpiryStrategy(): SensexExpiryIntradayStrategy {
+    return this.expiryStrategy;
+  }
+
+  getNiftyStrategy(): NiftyIntradayStrategy {
+    return this.niftyStrategy;
+  }
+
+  /**
+   * Dynamically determines:
+   * 1. Whether today is a SENSEX weekly expiry day (via Zebu BFO instrument master).
+   * 2. Yesterday's SENSEX High & Low (from PostgreSQL Candle history, with Zebu TPSeries fallback).
+   */
+  async refreshExpiryAndPrevDayContext(): Promise<void> {
+    const today = getIstDateString();
+    const todayStartMs = parseDateToUtcMs(today);
+
+    let isExpiryDay = false;
+    let nearestExpiryDate: string | null = null;
+
+    if (this.broker.isAuthenticated?.()) {
+      try {
+        const indexTick = this.wsClient.getLatestTick('BSE', '1');
+        let refPrice = indexTick?.ltp ?? d(0);
+        if (refPrice.lte(0)) {
+          const q = await this.broker.getQuotes('BSE', '1').catch(() => null);
+          if (q?.ltp.gt(0)) refPrice = q.ltp;
+        }
+        const atm = refPrice.gt(0) ? computeAtmStrike(refPrice, 100).toFixed(0) : '83500';
+        const results = await this.broker.searchScrip('BFO', `SENSEX ${atm} CE`);
+        const validExpiries = results
+          .filter(
+            (r) =>
+              (r.displayName
+                ? r.displayName.trim().toUpperCase().startsWith('SENSEX ')
+                : r.tradingSymbol.toUpperCase().startsWith('SENSEX') &&
+                  !/^SENSEX50/i.test(r.tradingSymbol)) && r.expiryDate
+          )
+          .map((r) => ({ expiryDate: r.expiryDate!, expMs: parseDateToUtcMs(r.expiryDate) }))
+          .filter((x) => x.expMs !== null && (todayStartMs === null || x.expMs >= todayStartMs))
+          .sort((a, b) => (a.expMs ?? Number.MAX_SAFE_INTEGER) - (b.expMs ?? Number.MAX_SAFE_INTEGER));
+
+        if (validExpiries.length > 0) {
+          nearestExpiryDate = validExpiries[0].expiryDate;
+          isExpiryDay = todayStartMs !== null && validExpiries[0].expMs === todayStartMs;
+        }
+      } catch {
+        // Non-fatal if broker search temporarily unavailable
+      }
+    }
+
+    // Fetch yesterday's SENSEX High & Low from PostgreSQL Candle table first
+    let prevDayHigh: ReturnType<typeof d> | null = null;
+    let prevDayLow: ReturnType<typeof d> | null = null;
+    let prevTradingDate: string | null = null;
+
+    try {
+      const prevRow = await prisma.candle.findFirst({
+        where: { exchange: 'BSE', token: '1', tradingDate: { lt: today } },
+        orderBy: { tradingDate: 'desc' },
+        select: { tradingDate: true },
+      });
+      if (prevRow) {
+        prevTradingDate = prevRow.tradingDate;
+        const agg = await prisma.candle.aggregate({
+          where: { exchange: 'BSE', token: '1', tradingDate: prevTradingDate },
+          _max: { high: true },
+          _min: { low: true },
+        });
+        if (agg._max.high && agg._min.low) {
+          prevDayHigh = d(agg._max.high);
+          prevDayLow = d(agg._min.low);
+        }
+      }
+    } catch {
+      // Fall back to TPSeries
+    }
+
+    // Fallback to Zebu TPSeries (last 6 calendar days) if DB doesn't have yesterday's SENSEX candles
+    if ((!prevDayHigh || !prevDayLow) && this.broker.isAuthenticated?.() && this.broker.getTimePriceSeries) {
+      try {
+        const [y, m, day] = today.split('-').map(Number);
+        const todayMidnightUtc = Math.floor(Date.UTC(y, m - 1, day, 0, 0, 0) / 1000);
+        const startSec = todayMidnightUtc - 6 * 86_400;
+        const bars = await this.broker.getTimePriceSeries({
+          exchange: 'BSE',
+          token: '1',
+          startEpochSec: startSec,
+          endEpochSec: todayMidnightUtc,
+          intervalMinutes: 1,
+        });
+        const byDate = new Map<string, { high: ReturnType<typeof d>; low: ReturnType<typeof d> }>();
+        for (const b of bars) {
+          const bDate = getIstDateString(new Date(b.bucketTime * 1000));
+          if (bDate >= today) continue;
+          const cur = byDate.get(bDate);
+          if (!cur) {
+            byDate.set(bDate, { high: b.high, low: b.low });
+          } else {
+            if (b.high.gt(cur.high)) cur.high = b.high;
+            if (b.low.lt(cur.low)) cur.low = b.low;
+          }
+        }
+        const dates = Array.from(byDate.keys()).sort();
+        if (dates.length > 0) {
+          prevTradingDate = dates[dates.length - 1];
+          prevDayHigh = byDate.get(prevTradingDate)!.high;
+          prevDayLow = byDate.get(prevTradingDate)!.low;
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    this.expiryStrategy.setExpiryContext({
+      isExpiryDay,
+      nearestExpiryDate,
+      prevDayHigh,
+      prevDayLow,
+      prevTradingDate,
+    });
   }
 
   setOnStateChanged(cb: () => void): void {
@@ -177,47 +313,65 @@ export class StrategyEngine {
     }
 
     const clock = getIstClock();
-    const outcome = this.strategy.onCandleClose(candle, clock);
 
-    // Persist signal & frozen squeeze range BEFORE submitting any broker order!
-    if (outcome.signal) {
-      const session = await this.ensureTodaySession();
-      const sr = outcome.signal.squeezeRange;
-      await prisma.tradingSession.update({
-        where: { id: session.id },
-        data: {
-          strategyStatus: 'SIGNAL_GENERATED',
-          signalSummary: outcome.signal.reason,
-          triggerSummary: outcome.signal.reason,
-          squeezeRange: sr
-            ? {
-                rangeStartTime: sr.rangeStartTime,
-                rangeStartBucket: sr.rangeStartBucket,
-                rangeEndTime: sr.rangeEndTime,
-                rangeHigh: sr.rangeHigh.toFixed(4),
-                rangeLow: sr.rangeLow.toFixed(4),
-                rangeWidth: sr.rangeWidth.toFixed(4),
-                referenceLevel: sr.referenceLevel.toFixed(4),
-                squeezeThreshold: sr.squeezeThreshold.toFixed(4),
-                signalCandleTime: sr.signalCandleTime,
-                signalCandleBucket: sr.signalCandleBucket,
-                entryTargetTime: sr.entryTargetTime,
-                entryTargetBucket: sr.entryTargetBucket,
-                direction: outcome.signal.direction,
-                signalId: outcome.signal.signalId,
-                triggerPrice: outcome.signal.triggerPrice.toFixed(4),
-              }
-            : undefined,
-        },
-      });
-      await executionLogger.strategy(
-        'SQUEEZE_SIGNAL',
-        `Persisted ${outcome.signal.direction} signal (${outcome.signal.signalId}). Scheduled entry at next minute open (${sr?.entryTargetTime ?? 'next bar'}).`
-      );
+    // Route BSE|1 (SENSEX) candles to SENSEX_SQUEEZE and SENSEX_EXPIRY
+    if (candle.exchange === 'BSE' && candle.token === '1') {
+      const outcome = this.strategy.onCandleClose(candle, clock);
+
+      // Persist signal & frozen squeeze range BEFORE submitting any broker order!
+      if (outcome.signal) {
+        const session = await this.ensureTodaySession();
+        const sr = outcome.signal.squeezeRange;
+        await prisma.tradingSession.update({
+          where: { id: session.id },
+          data: {
+            strategyStatus: 'SIGNAL_GENERATED',
+            signalSummary: outcome.signal.reason,
+            triggerSummary: outcome.signal.reason,
+            squeezeRange: sr
+              ? {
+                  rangeStartTime: sr.rangeStartTime,
+                  rangeStartBucket: sr.rangeStartBucket,
+                  rangeEndTime: sr.rangeEndTime,
+                  rangeHigh: sr.rangeHigh.toFixed(4),
+                  rangeLow: sr.rangeLow.toFixed(4),
+                  rangeWidth: sr.rangeWidth.toFixed(4),
+                  referenceLevel: sr.referenceLevel.toFixed(4),
+                  squeezeThreshold: sr.squeezeThreshold.toFixed(4),
+                  signalCandleTime: sr.signalCandleTime,
+                  signalCandleBucket: sr.signalCandleBucket,
+                  entryTargetTime: sr.entryTargetTime,
+                  entryTargetBucket: sr.entryTargetBucket,
+                  direction: outcome.signal.direction,
+                  signalId: outcome.signal.signalId,
+                  triggerPrice: outcome.signal.triggerPrice.toFixed(4),
+                }
+              : undefined,
+          },
+        });
+        await executionLogger.strategy(
+          'SQUEEZE_SIGNAL',
+          `Persisted ${outcome.signal.direction} signal (${outcome.signal.signalId}). Scheduled entry at next minute open (${sr?.entryTargetTime ?? 'next bar'}).`
+        );
+      }
+
+      if (outcome.exit) {
+        await executionLogger.risk('ISL_DETECTED', outcome.exit.label);
+      }
+
+      // Also evaluate SENSEX Intraday (Expiry Days Only)
+      const expiryOutcome = this.expiryStrategy.onCandleClose(candle, clock);
+      if (expiryOutcome.signal) {
+        await executionLogger.strategy(
+          'SENSEX_EXPIRY_SIGNAL',
+          `[SENSEX Expiry] ${expiryOutcome.signal.reason}`
+        );
+      }
     }
 
-    if (outcome.exit) {
-      await executionLogger.risk('ISL_DETECTED', outcome.exit.label);
+    // Route NSE|26000 (NIFTY) candles to NIFTY_INTRADAY
+    if (candle.exchange === 'NSE' && candle.token === '26000') {
+      this.niftyStrategy.onCandleClose(candle, clock);
     }
 
     this.onStateChanged?.();
@@ -227,25 +381,40 @@ export class StrategyEngine {
     const clock = getIstClock();
     const config = await this.getOrCreateConfig();
 
-    // Index tick: sub-millisecond in-memory check for next-minute open entry OR next-minute ISL exit
+    // SENSEX Index tick (BSE|1): sub-millisecond check for SENSEX_SQUEEZE & SENSEX_EXPIRY
     if (tick.exchange === config.underlyingExchange && tick.token === config.underlyingToken) {
       const tickAction = this.strategy.onIndexTick(tick, clock);
       if (tickAction.signalToExecuteNow) {
-        await this.handleSignal(tickAction.signalToExecuteNow);
+        await this.handleSignalForStrategy('SENSEX_SQUEEZE', tickAction.signalToExecuteNow);
       }
       if (tickAction.exitToExecuteNow) {
-        await this.executeAtomicStrategyExit(tickAction.exitToExecuteNow);
+        await this.executeAtomicStrategyExit(tickAction.exitToExecuteNow, 'SENSEX_SQUEEZE');
+      }
+
+      const expiryAction = this.expiryStrategy.onIndexTick(tick, clock);
+      if (expiryAction.signalToExecuteNow) {
+        await this.handleSignalForStrategy('SENSEX_EXPIRY', expiryAction.signalToExecuteNow);
       }
       return;
     }
 
-    // Option tick: ZERO DB queries on hot path! Check SL & +100% Target in-memory (< 0.1ms)
+    // NIFTY Index tick (NSE|26000): 11:30 IST ±0.2% check for NIFTY_INTRADAY
+    if (tick.exchange === 'NSE' && tick.token === '26000') {
+      const niftyAction = this.niftyStrategy.onIndexTick(tick, clock);
+      if (niftyAction.signalToExecuteNow) {
+        await this.handleSignalForStrategy('NIFTY_INTRADAY', niftyAction.signalToExecuteNow);
+      }
+      return;
+    }
+
+    // Option tick: ZERO DB queries on hot path! Check SL, Target & Breakeven in-memory (< 0.1ms)
     const key = `${tick.exchange}|${tick.token}`;
     const openPositions = this.openPositionsByKey.get(key);
     if (!openPositions || openPositions.length === 0) return;
 
     const nowMs = Date.now();
     for (const pos of openPositions) {
+      const strat = this.getStrategy(pos.strategyId);
       const avgEntry = d(pos.avgEntryPrice);
       const unrealized = tick.ltp.minus(avgEntry).mul(pos.quantity).toDecimalPlaces(4);
 
@@ -259,15 +428,15 @@ export class StrategyEngine {
       if (!hasPendingBuy && activeSl.gt(0) && tick.ltp.lte(activeSl)) {
         await this.executeAtomicPositionExit(pos.id, {
           reason: 'SL',
-          label: `OPTION_SL_50PCT_TRIGGERED (LTP ₹${tick.ltp.toFixed(2)} ≤ SL ₹${activeSl.toFixed(2)})`,
+          label: `OPTION_SL_TRIGGERED [${pos.strategyId}] (LTP ₹${tick.ltp.toFixed(2)} ≤ SL ₹${activeSl.toFixed(2)})`,
           immediate: true,
         });
         continue;
       }
 
-      // 2. Option Target (+100% profit) check (immediate exit before any DB write)
-      if (this.strategy.checkOptionTargetExit) {
-        const tgtExit = this.strategy.checkOptionTargetExit({
+      // 2. Option Target check (+100% Squeeze, none Expiry, +200% NIFTY)
+      if (strat.checkOptionTargetExit) {
+        const tgtExit = strat.checkOptionTargetExit({
           avgEntryPrice: avgEntry,
           liveLtp: tick.ltp,
           targetPrice: pos.targetPrice ? d(pos.targetPrice) : null,
@@ -293,44 +462,59 @@ export class StrategyEngine {
           .catch(() => null);
       }
 
-      // 4. Break-even / trailing ratchet (returns null for Sensex Squeeze everyday)
-      const ratchet = this.strategy.computeRatchetSl({
-        avgEntryPrice: avgEntry,
-        liveLtp: tick.ltp,
-        initialSlPrice: d(pos.initialSlPrice),
-        activeSlPrice: d(pos.activeSlPrice),
-        breakevenActivated: pos.breakevenActivated,
-      });
-
-      if (ratchet) {
-        await this.executionEngine.ratchetExchangeSl({
-          position: pos,
-          newExactSl: ratchet.newSl,
-          isBreakeven: ratchet.isBreakeven,
+      // 4. Break-even / trailing ratchet (+50% -> cost on SENSEX_EXPIRY & NIFTY_INTRADAY; null on SENSEX_SQUEEZE)
+      if (!hasPendingBuy) {
+        const ratchet = strat.computeRatchetSl({
+          avgEntryPrice: avgEntry,
+          liveLtp: tick.ltp,
+          initialSlPrice: d(pos.initialSlPrice),
+          activeSlPrice: d(pos.activeSlPrice),
+          breakevenActivated: pos.breakevenActivated,
         });
+
+        if (ratchet) {
+          await this.executionEngine.ratchetExchangeSl({
+            position: pos,
+            newExactSl: ratchet.newSl,
+            isBreakeven: ratchet.isBreakeven,
+          });
+          await this.refreshOpenPositionsCache();
+        }
       }
     }
   }
 
-  /**
-   * Executes a scheduled next-minute entry signal with strict contract verification,
-   * live Zebu balance allocation, and one-trade-per-day enforcement.
-   */
   async handleSignal(signal: StrategySignal): Promise<void> {
-    if (this.isProcessingSignal) return;
-    this.isProcessingSignal = true;
+    return this.handleSignalForStrategy('SENSEX_SQUEEZE', signal);
+  }
+
+  /**
+   * Executes a scheduled entry signal for any of the 3 managed strategies with strict
+   * contract verification, live Zebu balance allocation, per-strategy % & strike count,
+   * and one-trade-per-day enforcement per strategy.
+   */
+  async handleSignalForStrategy(
+    strategyId: ManagedStrategyId,
+    signal: StrategySignal
+  ): Promise<void> {
+    if (this.processingSignals.has(strategyId)) return;
+    this.processingSignals.add(strategyId);
+
+    const strat = this.getStrategy(strategyId);
+    const meta = STRATEGY_META[strategyId];
 
     try {
       const config = await this.getOrCreateConfig();
+      const allConfigs = extractStrategyConfigs(config);
+      const stratCfg = allConfigs[strategyId];
       const session = await this.ensureTodaySession();
 
-      if (!config.entriesEnabled) {
-        this.strategy.markDayCompleted?.(
-          `Signal ${signal.direction} skipped — Entries DISABLED.`
-        );
+      if (!config.entriesEnabled || !stratCfg.enabled) {
+        const why = !config.entriesEnabled ? 'Master Entries DISABLED' : `${meta.shortName} disabled in Settings`;
+        strat.markDayCompleted?.(`Signal ${signal.direction} skipped — ${why}.`);
         await executionLogger.strategy(
           'SIGNAL_SKIPPED',
-          `Signal ${signal.direction} (${signal.reason}) ignored because Entries are DISABLED.`
+          `[${meta.shortName}] Signal ${signal.direction} (${signal.reason}) ignored (${why}).`
         );
         return;
       }
@@ -338,7 +522,7 @@ export class StrategyEngine {
       if (config.tradingMode === 'LIVE_MANUAL') {
         await executionLogger.strategy(
           'MANUAL_SIGNAL',
-          `LIVE MANUAL MODE: Signal ${signal.direction} generated (${signal.reason}). Awaiting operator confirmation.`
+          `[${meta.shortName}] LIVE MANUAL MODE: Signal ${signal.direction} generated (${signal.reason}).`
         );
         return;
       }
@@ -347,15 +531,16 @@ export class StrategyEngine {
       if (this.wsClient.getFeedHealth() === 'STALE') {
         await executionLogger.risk(
           'STALE_FEED_BLOCK',
-          `Skipped entry for ${signal.signalId}: Market data feed is STALE.`
+          `[${meta.shortName}] Skipped entry for ${signal.signalId}: Market data feed is STALE.`
         );
         return;
       }
 
-      // Guard: Enforce max 1 trade per day even across restarts
+      // Guard: Enforce max 1 trade per day PER STRATEGY even across restarts
       const existingOrdersToday = await prisma.orderSlice.count({
         where: {
           sessionId: session.id,
+          strategyId,
           purpose: 'ENTRY',
           status: { notIn: ['REJECTED', 'FAILED', 'CANCELLED'] },
         },
@@ -363,7 +548,7 @@ export class StrategyEngine {
       if (existingOrdersToday > 0) {
         await executionLogger.risk(
           'MAX_TRADES_GUARD',
-          `Blocked duplicate entry ${signal.signalId}: 1 trade already taken today.`
+          `[${meta.shortName}] Blocked duplicate entry ${signal.signalId}: 1 trade already taken today.`
         );
         return;
       }
@@ -372,11 +557,11 @@ export class StrategyEngine {
       const limits = await this.broker.getLimits();
       const availableBalance = limits.availableMargin;
 
-      const strikeCount = (config.multiStrikeEnabled ? config.strikeCount : 1) as StrikeCount;
-      const atmStrike = computeAtmStrike(signal.triggerPrice, config.strikeStep);
+      const strikeCount = stratCfg.strikeCount as StrikeCount;
+      const atmStrike = computeAtmStrike(signal.triggerPrice, meta.strikeStep);
       const slots = buildStrikePattern({
         atmStrike,
-        strikeStep: config.strikeStep,
+        strikeStep: meta.strikeStep,
         optionType: signal.direction,
         strikeCount,
       });
@@ -385,33 +570,35 @@ export class StrategyEngine {
       let quotes: StrikeQuoteInput[];
       try {
         quotes = await this.resolveStrikeQuotes(
-          config.exchange,
-          config.underlyingSymbol,
+          meta.exchange,
+          meta.underlyingSymbol,
           signal.direction,
           slots
         );
       } catch (contractErr) {
         const msg = contractErr instanceof Error ? contractErr.message : String(contractErr);
-        await prisma.tradingSession.update({
-          where: { id: session.id },
-          data: {
-            dayStatus: 'BLOCKED',
-            strategyStatus: 'DAY_COMPLETED',
-            notes: `Skipped: ${msg}`,
-          },
-        });
-        this.strategy.markDayCompleted?.(`Skipped: ${msg}`);
-        await executionLogger.warn('CONTRACT_SKIPPED', `No trade today: ${msg}`);
+        if (strategyId === 'SENSEX_SQUEEZE') {
+          await prisma.tradingSession.update({
+            where: { id: session.id },
+            data: {
+              dayStatus: 'BLOCKED',
+              strategyStatus: 'DAY_COMPLETED',
+              notes: `Skipped: ${msg}`,
+            },
+          });
+        }
+        strat.markDayCompleted?.(`Skipped: ${msg}`);
+        await executionLogger.warn('CONTRACT_SKIPPED', `[${meta.shortName}] No trade today: ${msg}`);
         this.onStateChanged?.();
         return;
       }
 
       const plan = calculateCapitalAllocation({
         availableBalance,
-        capitalPercent: d(config.capitalPercent),
-        allocationMode: config.allocationMode,
-        fixedLots: config.fixedLots,
-        multiStrikeEnabled: config.multiStrikeEnabled,
+        capitalPercent: d(stratCfg.capitalPercent),
+        allocationMode: stratCfg.allocationMode,
+        fixedLots: stratCfg.fixedLots,
+        multiStrikeEnabled: strikeCount > 1,
         strikeCount,
         optionType: signal.direction,
         entryBufferPercent: d(config.entryBufferPercent),
@@ -423,43 +610,48 @@ export class StrategyEngine {
           .filter((l) => !l.affordable)
           .map((l) => `${l.role}: ${l.rejectionReason}`)
           .join('; ');
-        await prisma.tradingSession.update({
-          where: { id: session.id },
-          data: {
-            dayStatus: 'BLOCKED',
-            strategyStatus: 'DAY_COMPLETED',
-            notes: `Allocation blocked: ${reasons}`,
-          },
-        });
-        this.strategy.markDayCompleted?.(`Allocation skipped: ${reasons}`);
-        await executionLogger.risk('ALLOCATION_BLOCKED', `Entry skipped: ${reasons}`);
+        if (strategyId === 'SENSEX_SQUEEZE') {
+          await prisma.tradingSession.update({
+            where: { id: session.id },
+            data: {
+              dayStatus: 'BLOCKED',
+              strategyStatus: 'DAY_COMPLETED',
+              notes: `Allocation blocked: ${reasons}`,
+            },
+          });
+        }
+        strat.markDayCompleted?.(`Allocation skipped: ${reasons}`);
+        await executionLogger.risk('ALLOCATION_BLOCKED', `[${meta.shortName}] Entry skipped: ${reasons}`);
         this.onStateChanged?.();
         return;
       }
 
-      await prisma.tradingSession.update({
-        where: { id: session.id },
-        data: {
-          startingCapital: d(session.startingCapital).gt(0)
-            ? session.startingCapital
-            : availableBalance.toFixed(4),
-          allocationMode: config.allocationMode,
-          allocatedCapital: plan.availableTradeCapital.toFixed(4),
-          usedCapital: plan.totalExecutableCapital.toFixed(4),
-          strategyStatus: 'POSITION_OPEN',
-          signalSummary: `${signal.direction} @ ${signal.triggerPrice.toFixed(2)} (${signal.reason})`,
-        },
-      });
+      if (strategyId === 'SENSEX_SQUEEZE') {
+        await prisma.tradingSession.update({
+          where: { id: session.id },
+          data: {
+            startingCapital: d(session.startingCapital).gt(0)
+              ? session.startingCapital
+              : availableBalance.toFixed(4),
+            allocationMode: stratCfg.allocationMode,
+            allocatedCapital: plan.availableTradeCapital.toFixed(4),
+            usedCapital: plan.totalExecutableCapital.toFixed(4),
+            strategyStatus: 'POSITION_OPEN',
+            signalSummary: `${signal.direction} @ ${signal.triggerPrice.toFixed(2)} (${signal.reason})`,
+          },
+        });
+      }
 
       const result = await this.executionEngine.executeMultiStrikeEntry({
+        strategyId,
         sessionId: session.id,
         signalId: signal.signalId,
         legs: plan.legs,
-        computeInitialSl: (avgEntry) => this.strategy.computeInitialSl(avgEntry),
+        computeInitialSl: (avgEntry) => strat.computeInitialSl(avgEntry),
       });
 
       if (result.positionsCreated.length > 0) {
-        this.strategy.setLifecycleState?.('POSITION_OPEN');
+        strat.setLifecycleState?.('POSITION_OPEN');
         this.wsClient.subscribe(
           result.positionsCreated.map((p) => ({ exchange: p.exchange, token: p.token }))
         );
@@ -470,10 +662,10 @@ export class StrategyEngine {
     } catch (err) {
       await executionLogger.error(
         'STRATEGY_EXECUTION',
-        `Failed to execute signal ${signal.signalId}: ${err instanceof Error ? err.message : String(err)}`
+        `[${meta.shortName}] Failed to execute signal ${signal.signalId}: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
-      this.isProcessingSignal = false;
+      this.processingSignals.delete(strategyId);
     }
   }
 
@@ -602,11 +794,16 @@ export class StrategyEngine {
    * Atomic exit for all open positions (ISL or TIME exit) — prevents duplicate sell orders
    * if multiple conditions trigger simultaneously.
    */
-  async executeAtomicStrategyExit(instruction: StrategyExitInstruction): Promise<void> {
+  async executeAtomicStrategyExit(
+    instruction: StrategyExitInstruction,
+    strategyId?: ManagedStrategyId
+  ): Promise<void> {
     if (this.isExitingPositions) return;
     this.isExitingPositions = true;
     try {
-      const openPositions = await prisma.position.findMany({ where: { status: 'OPEN' } });
+      const openPositions = await prisma.position.findMany({
+        where: strategyId ? { status: 'OPEN', strategyId } : { status: 'OPEN' },
+      });
       if (openPositions.length === 0) return;
 
       const purpose = instruction.reason === 'TIME' ? 'TIME_EXIT' : 'STRATEGY_EXIT';
@@ -619,7 +816,13 @@ export class StrategyEngine {
         });
       }
 
-      this.strategy.markDayCompleted?.(`Day completed via ${instruction.reason}`);
+      if (strategyId) {
+        this.getStrategy(strategyId).markDayCompleted?.(`Day completed via ${instruction.reason}`);
+      } else {
+        this.strategy.markDayCompleted?.(`Day completed via ${instruction.reason}`);
+        this.expiryStrategy.markDayCompleted(`Day completed via ${instruction.reason}`);
+        this.niftyStrategy.markDayCompleted(`Day completed via ${instruction.reason}`);
+      }
       await this.refreshOpenPositionsCache();
       this.onStateChanged?.();
     } catch (err) {
@@ -633,7 +836,7 @@ export class StrategyEngine {
   }
 
   /**
-   * Atomic single-position exit (e.g., +100% Option Target reached on an individual leg).
+   * Atomic single-position exit (e.g., Target or Backup SL reached on an individual leg).
    */
   async executeAtomicPositionExit(
     positionId: string,
@@ -650,9 +853,15 @@ export class StrategyEngine {
         reason: instruction.label,
       });
 
-      const remainingOpen = await prisma.position.count({ where: { status: 'OPEN' } });
-      if (remainingOpen === 0) {
-        this.strategy.markDayCompleted?.(`Day completed via ${instruction.reason}`);
+      if (pos) {
+        const remainingForStrat = await prisma.position.count({
+          where: { status: 'OPEN', strategyId: pos.strategyId },
+        });
+        if (remainingForStrat === 0) {
+          this.getStrategy(pos.strategyId).markDayCompleted?.(
+            `Day completed via ${instruction.reason}`
+          );
+        }
       }
       await this.refreshOpenPositionsCache();
       this.onStateChanged?.();
@@ -707,11 +916,11 @@ export class StrategyEngine {
     const currentBucket = Math.floor(clock.epochMs / 60_000) * 60;
     const state = this.strategy.getState();
 
-    // Authoritative server-clock trigger for next-minute open entry (even if index tick is slightly delayed)
+    // Authoritative server-clock trigger for next-minute open entry (SENSEX_SQUEEZE)
     if (
       state.pendingEntrySignal &&
       currentBucket >= state.pendingEntrySignal.executeAtBucket &&
-      !this.isProcessingSignal
+      !this.processingSignals.has('SENSEX_SQUEEZE')
     ) {
       const syntheticTick: MarketTick = {
         exchange: 'BSE',
@@ -721,11 +930,48 @@ export class StrategyEngine {
       };
       const action = this.strategy.onIndexTick(syntheticTick, clock);
       if (action.signalToExecuteNow) {
-        await this.handleSignal(action.signalToExecuteNow);
+        await this.handleSignalForStrategy('SENSEX_SQUEEZE', action.signalToExecuteNow);
       }
     }
 
-    // Authoritative server-clock trigger for next-minute ISL exit
+    // Authoritative server-clock trigger for next-minute open entry (SENSEX_EXPIRY)
+    const expState = this.expiryStrategy.getState();
+    if (
+      expState.pendingEntrySignal &&
+      currentBucket >= expState.pendingEntrySignal.executeAtBucket &&
+      !this.processingSignals.has('SENSEX_EXPIRY')
+    ) {
+      const syntheticTick: MarketTick = {
+        exchange: 'BSE',
+        token: '1',
+        ltp: expState.pendingEntrySignal.triggerPrice,
+        timestampMs: clock.epochMs,
+      };
+      const action = this.expiryStrategy.onIndexTick(syntheticTick, clock);
+      if (action.signalToExecuteNow) {
+        await this.handleSignalForStrategy('SENSEX_EXPIRY', action.signalToExecuteNow);
+      }
+    }
+
+    // Authoritative server-clock trigger at 11:30 IST for NIFTY_INTRADAY
+    if (
+      clock.minutesFromMidnight >= 11 * 60 + 30 &&
+      clock.minutesFromMidnight <= 11 * 60 + 31 &&
+      !this.processingSignals.has('NIFTY_INTRADAY')
+    ) {
+      const niftyTick = this.wsClient.getLatestTick('NSE', '26000');
+      if (niftyTick && niftyTick.ltp.gt(0)) {
+        const action = this.niftyStrategy.onIndexTick(
+          { ...niftyTick, timestampMs: clock.epochMs },
+          clock
+        );
+        if (action.signalToExecuteNow) {
+          await this.handleSignalForStrategy('NIFTY_INTRADAY', action.signalToExecuteNow);
+        }
+      }
+    }
+
+    // Authoritative server-clock trigger for next-minute ISL exit (SENSEX_SQUEEZE)
     if (
       state.pendingIslExit &&
       state.pendingIslExit.executeAtBucket !== undefined &&
@@ -740,7 +986,7 @@ export class StrategyEngine {
       };
       const action = this.strategy.onIndexTick(syntheticTick, clock);
       if (action.exitToExecuteNow) {
-        await this.executeAtomicStrategyExit(action.exitToExecuteNow);
+        await this.executeAtomicStrategyExit(action.exitToExecuteNow, 'SENSEX_SQUEEZE');
       }
     }
 

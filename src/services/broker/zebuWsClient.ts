@@ -39,18 +39,26 @@ export class ZebuMarketWsClient extends EventEmitter {
   private lastTickAtMs = 0;
   private intentionalClose = false;
 
-  // 1-minute candle aggregator for index token
-  private trackedIndexKey: string | null = null;
-  private trackedIndexSymbol = 'SENSEX';
-  private activeCandle: CandleBar | null = null;
+  // Multi-index 1-minute candle aggregators (e.g. BSE|1 SENSEX and NSE|26000 NIFTY)
+  private trackedIndices = new Map<string, { symbol: string; activeCandle: CandleBar | null }>();
+  private primaryIndexKey: string | null = null;
 
   constructor(private readonly wsUrl: string = env.ZEBU_WS_URL) {
     super();
   }
 
   setTrackedIndex(exchange: string, token: string, symbol: string): void {
-    this.trackedIndexKey = `${exchange}|${token}`;
-    this.trackedIndexSymbol = symbol;
+    this.primaryIndexKey = `${exchange}|${token}`;
+    this.addTrackedIndex(exchange, token, symbol);
+  }
+
+  addTrackedIndex(exchange: string, token: string, symbol: string): void {
+    const key = `${exchange}|${token}`;
+    if (!this.trackedIndices.has(key)) {
+      this.trackedIndices.set(key, { symbol, activeCandle: null });
+    } else {
+      this.trackedIndices.get(key)!.symbol = symbol;
+    }
     this.subscribe([{ exchange, token }]);
   }
 
@@ -167,8 +175,10 @@ export class ZebuMarketWsClient extends EventEmitter {
     return this.connected && this.authenticated;
   }
 
-  getActiveCandle(): CandleBar | null {
-    return this.activeCandle;
+  getActiveCandle(exchange?: string, token?: string): CandleBar | null {
+    const key = exchange && token ? `${exchange}|${token}` : this.primaryIndexKey;
+    if (!key) return null;
+    return this.trackedIndices.get(key)?.activeCandle ?? null;
   }
 
   ingestTick(tick: MarketTick): void {
@@ -178,24 +188,26 @@ export class ZebuMarketWsClient extends EventEmitter {
 
     // Close any completed minute candle BEFORE emitting the new minute's tick
     // so next-minute open entries & ISL exits fire immediately on the first tick of the new minute.
-    if (this.trackedIndexKey && key === this.trackedIndexKey) {
-      this.updateIndexCandle(tick);
+    if (this.trackedIndices.has(key)) {
+      this.updateIndexCandle(key, tick);
     }
 
     this.emit('tick', tick);
   }
 
   /**
-   * Called by the 1-second authoritative server clock so a completed 1-minute candle
-   * closes promptly at :00 even if the next index tick is delayed by a few seconds.
+   * Called by the 1-second authoritative server clock so completed 1-minute candles
+   * for ALL tracked indices (SENSEX + NIFTY) close promptly at :00 even if ticks pause briefly.
    */
   flushCompletedCandleIfMinuteRolled(nowMs: number = Date.now()): void {
-    if (!this.activeCandle) return;
     const currentBucket = Math.floor(nowMs / 60_000) * 60;
-    if (currentBucket > this.activeCandle.bucketTime) {
-      const closed = { ...this.activeCandle };
-      this.activeCandle = null;
-      this.emit('candle_close', closed);
+    for (const tracker of this.trackedIndices.values()) {
+      if (!tracker.activeCandle) continue;
+      if (currentBucket > tracker.activeCandle.bucketTime) {
+        const closed = { ...tracker.activeCandle };
+        tracker.activeCandle = null;
+        this.emit('candle_close', closed);
+      }
     }
   }
 
@@ -251,21 +263,24 @@ export class ZebuMarketWsClient extends EventEmitter {
     }
   }
 
-  private updateIndexCandle(tick: MarketTick): void {
-    // Only build 1-minute SENSEX candles during official Indian market hours (09:15–15:30 IST)
+  private updateIndexCandle(key: string, tick: MarketTick): void {
+    // Only build 1-minute index candles during official Indian market hours (09:15–15:30 IST)
     const ist = getIstClock(new Date(tick.timestampMs));
     if (ist.minutesFromMidnight < 9 * 60 + 15 || ist.minutesFromMidnight > 15 * 60 + 30) {
       return;
     }
 
+    const tracker = this.trackedIndices.get(key);
+    if (!tracker) return;
+
     const bucketTime = Math.floor(tick.timestampMs / 60_000) * 60;
     const tradingDate = getIstDateString(new Date(tick.timestampMs));
 
-    if (!this.activeCandle) {
-      this.activeCandle = {
+    if (!tracker.activeCandle) {
+      tracker.activeCandle = {
         exchange: tick.exchange,
         token: tick.token,
-        symbol: this.trackedIndexSymbol,
+        symbol: tracker.symbol,
         tradingDate,
         bucketTime,
         open: tick.ltp,
@@ -274,18 +289,18 @@ export class ZebuMarketWsClient extends EventEmitter {
         close: tick.ltp,
         volume: tick.volume ?? 0,
       };
-      this.emit('candle_update', this.activeCandle);
+      this.emit('candle_update', tracker.activeCandle);
       return;
     }
 
-    if (bucketTime > this.activeCandle.bucketTime) {
-      const closed = { ...this.activeCandle };
+    if (bucketTime > tracker.activeCandle.bucketTime) {
+      const closed = { ...tracker.activeCandle };
       this.emit('candle_close', closed);
 
-      this.activeCandle = {
+      tracker.activeCandle = {
         exchange: tick.exchange,
         token: tick.token,
-        symbol: this.trackedIndexSymbol,
+        symbol: tracker.symbol,
         tradingDate,
         bucketTime,
         open: tick.ltp,
@@ -294,15 +309,15 @@ export class ZebuMarketWsClient extends EventEmitter {
         close: tick.ltp,
         volume: tick.volume ?? 0,
       };
-      this.emit('candle_update', this.activeCandle);
+      this.emit('candle_update', tracker.activeCandle);
       return;
     }
 
-    if (tick.ltp.gt(this.activeCandle.high)) this.activeCandle.high = tick.ltp;
-    if (tick.ltp.lt(this.activeCandle.low)) this.activeCandle.low = tick.ltp;
-    this.activeCandle.close = tick.ltp;
-    if (tick.volume !== undefined) this.activeCandle.volume = tick.volume;
-    this.emit('candle_update', this.activeCandle);
+    if (tick.ltp.gt(tracker.activeCandle.high)) tracker.activeCandle.high = tick.ltp;
+    if (tick.ltp.lt(tracker.activeCandle.low)) tracker.activeCandle.low = tick.ltp;
+    tracker.activeCandle.close = tick.ltp;
+    if (tick.volume !== undefined) tracker.activeCandle.volume = tick.volume;
+    this.emit('candle_update', tracker.activeCandle);
   }
 
   private startKeepAlive(): void {

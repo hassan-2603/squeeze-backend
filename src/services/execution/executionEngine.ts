@@ -156,6 +156,7 @@ export class ExecutionEngine {
    * fills in parallel via OrderBook + TradeBook.
    */
   async executeMultiStrikeEntry(params: {
+    strategyId?: string;
     sessionId: string;
     signalId: string;
     legs: StrikeAllocationLeg[];
@@ -175,6 +176,7 @@ export class ExecutionEngine {
   }
 
   private async executeMultiStrikeEntryInternal(params: {
+    strategyId?: string;
     sessionId: string;
     signalId: string;
     legs: StrikeAllocationLeg[];
@@ -185,6 +187,7 @@ export class ExecutionEngine {
     };
     productType?: string;
   }): Promise<EntryExecutionResult> {
+    const strategyId = params.strategyId ?? 'SENSEX_SQUEEZE';
     const productType = params.productType ?? 'M';
     const tradingDate = getIstDateString();
     let submittedSlices = 0;
@@ -239,6 +242,7 @@ export class ExecutionEngine {
 
         const sliceRow = await prisma.orderSlice.create({
           data: {
+            strategyId,
             idempotencyKey: slice.idempotencyKey,
             sessionId: params.sessionId,
             mode: 'LIVE',
@@ -387,6 +391,7 @@ export class ExecutionEngine {
 
       const position = await prisma.position.create({
         data: {
+          strategyId,
           sessionId: params.sessionId,
           tradingDate,
           exchange: leg.exchange,
@@ -524,6 +529,7 @@ export class ExecutionEngine {
 
       const row = await prisma.orderSlice.create({
         data: {
+          strategyId: position.strategyId,
           idempotencyKey: slice.idempotencyKey,
           sessionId: position.sessionId,
           positionId: position.id,
@@ -944,6 +950,7 @@ export class ExecutionEngine {
     for (const slice of exitSlices) {
       const row = await prisma.orderSlice.create({
         data: {
+          strategyId: position.strategyId,
           idempotencyKey: slice.idempotencyKey,
           sessionId: position.sessionId,
           positionId: position.id,
@@ -1208,6 +1215,7 @@ export class ExecutionEngine {
 
       await tx.tradeRecord.create({
         data: {
+          strategyId: position.strategyId,
           sessionId: position.sessionId,
           positionId: position.id,
           tradingDate: position.tradingDate,

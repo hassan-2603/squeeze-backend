@@ -35,12 +35,14 @@ export async function runStartupRecovery(deps: {
     config.underlyingToken,
     config.underlyingSymbol
   );
+  // Also track NIFTY 50 spot (NSE|26000) for NIFTY Intraday strategy & Dashboard market card
+  wsClient.addTrackedIndex('NSE', '26000', 'NIFTY');
 
   // Restore today's completed 1-min candles & frozen squeeze state into SensexSqueezeEverydayStrategy
   const today = getIstDateString();
   const activeStrategy = strategyEngine.getStrategy();
   if (activeStrategy instanceof SensexSqueezeEverydayStrategy) {
-    const [todayCandles, todaySession, todayTradesCount] = await Promise.all([
+    const [todayCandles, todaySession, todaySqueezeTradesCount] = await Promise.all([
       prisma.candle.findMany({
         where: {
           tradingDate: today,
@@ -50,7 +52,7 @@ export async function runStartupRecovery(deps: {
         orderBy: { bucketTime: 'asc' },
       }),
       prisma.tradingSession.findUnique({ where: { tradingDate: today } }),
-      prisma.tradeRecord.count({ where: { tradingDate: today } }),
+      prisma.tradeRecord.count({ where: { tradingDate: today, strategyId: 'SENSEX_SQUEEZE' } }),
     ]);
 
     if (todayCandles.length > 0) {
@@ -71,7 +73,7 @@ export async function runStartupRecovery(deps: {
       );
     }
 
-    if (todayTradesCount > 0) {
+    if (todaySqueezeTradesCount > 0) {
       activeStrategy.markDayCompleted('Day already completed (restored from PostgreSQL)');
     } else if (todaySession?.squeezeRange && typeof todaySession.squeezeRange === 'object') {
       const sr = todaySession.squeezeRange as Record<string, unknown>;
@@ -104,6 +106,55 @@ export async function runStartupRecovery(deps: {
         });
       }
     }
+  }
+
+  // Restore today's NIFTY candles & open/completed state for SENSEX_EXPIRY and NIFTY_INTRADAY
+  const [niftyCandlesToday, openExpiryPos, openNiftyPos, expiryTradesCount, niftyTradesCount] =
+    await Promise.all([
+      prisma.candle.findMany({
+        where: { tradingDate: today, exchange: 'NSE', token: '26000' },
+        orderBy: { bucketTime: 'asc' },
+      }),
+      prisma.position.findFirst({
+        where: { tradingDate: today, strategyId: 'SENSEX_EXPIRY', status: 'OPEN' },
+      }),
+      prisma.position.findFirst({
+        where: { tradingDate: today, strategyId: 'NIFTY_INTRADAY', status: 'OPEN' },
+      }),
+      prisma.tradeRecord.count({ where: { tradingDate: today, strategyId: 'SENSEX_EXPIRY' } }),
+      prisma.tradeRecord.count({ where: { tradingDate: today, strategyId: 'NIFTY_INTRADAY' } }),
+    ]);
+
+  if (niftyCandlesToday.length > 0) {
+    strategyEngine.getNiftyStrategy().hydrateHistoricalCandles(
+      today,
+      niftyCandlesToday.map((c) => ({
+        exchange: c.exchange,
+        token: c.token,
+        symbol: c.symbol,
+        tradingDate: c.tradingDate,
+        bucketTime: c.bucketTime,
+        open: d(c.open),
+        high: d(c.high),
+        low: d(c.low),
+        close: d(c.close),
+        volume: Number(c.volume),
+      }))
+    );
+  }
+  if (openExpiryPos) {
+    strategyEngine
+      .getExpiryStrategy()
+      .restoreOpenPosition(today, openExpiryPos.optionType === 'PE' ? 'PE' : 'CE');
+  } else if (expiryTradesCount > 0) {
+    strategyEngine.getExpiryStrategy().markDayCompleted('Day already completed (restored from PostgreSQL)');
+  }
+  if (openNiftyPos) {
+    strategyEngine
+      .getNiftyStrategy()
+      .restoreOpenPosition(today, openNiftyPos.optionType === 'PE' ? 'PE' : 'CE');
+  } else if (niftyTradesCount > 0) {
+    strategyEngine.getNiftyStrategy().markDayCompleted('Day already completed (restored from PostgreSQL)');
   }
 
   // Always start authoritative IST server clock & reconciliation loop
@@ -148,6 +199,7 @@ export async function runStartupRecovery(deps: {
     }
 
     const recon = await reconciliationService.reconcileNow();
+    await strategyEngine.refreshExpiryAndPrevDayContext();
     await executionLogger.info(
       'RECOVERY',
       `Auto-restored Zebu MYNT session (${maskSecret(active.account.clientId)}), reconnected NorenWSTP, reconciled ${recon.ordersSynced} order(s) and ${openPositions.length} open leg(s).`

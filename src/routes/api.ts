@@ -17,6 +17,11 @@ import { ExecutionEngine } from '../services/execution/executionEngine.js';
 import { ReconciliationService } from '../services/execution/reconciliationService.js';
 import { StrategyEngine } from '../services/strategy/strategyEngine.js';
 import {
+  extractStrategyConfigs,
+  ManagedStrategyId,
+  STRATEGY_META,
+} from '../services/strategy/strategyConfigHelper.js';
+import {
   computeHistoricalPerformanceSummary,
   loadHistoricalSqueezeFixture,
 } from '../services/strategy/historicalReferenceService.js';
@@ -32,6 +37,20 @@ export interface ApiDependencies {
   strategyEngine: StrategyEngine;
   broadcastState: () => void;
 }
+
+const perStrategyConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  allocationMode: z.enum(['FIXED_LOTS', 'FIXED_PREMIUM']).optional(),
+  fixedLots: z.number().int().min(1).max(500).optional(),
+  capitalPercent: z.number().min(0.1).max(100).optional(),
+  strikeCount: z
+    .number()
+    .int()
+    .refine((v) => (ALLOWED_STRIKE_COUNTS as readonly number[]).includes(v), {
+      message: 'Strike count must be one of 1, 2, 3, 5, 7, 9, 11',
+    })
+    .optional(),
+});
 
 const updateSettingsSchema = z.object({
   allocationMode: z.enum(['FIXED_LOTS', 'FIXED_PREMIUM']).optional(),
@@ -54,6 +73,13 @@ const updateSettingsSchema = z.object({
   confirmedLotSize: z.number().int().min(1).max(1000).optional(),
   entryBufferPercent: z.number().min(0).max(10).optional(),
   strategyConfirmations: z.record(z.unknown()).optional(),
+  strategyConfigs: z
+    .object({
+      SENSEX_SQUEEZE: perStrategyConfigSchema.optional(),
+      SENSEX_EXPIRY: perStrategyConfigSchema.optional(),
+      NIFTY_INTRADAY: perStrategyConfigSchema.optional(),
+    })
+    .optional(),
 });
 
 const brokerCredentialsSchema = z.object({
@@ -101,7 +127,16 @@ export function createApiRouter(deps: ApiDependencies): Router {
   router.get('/dashboard', async (_req: Request, res: Response) => {
     try {
       const clock = getIstClock();
-      const [config, brokerAccount, todaySession, openPositions, candles, logs] = await Promise.all([
+      const [
+        config,
+        brokerAccount,
+        todaySession,
+        openPositions,
+        sensexCandlesRaw,
+        niftyCandlesRaw,
+        todayTrades,
+        logs,
+      ] = await Promise.all([
         strategyEngine.getOrCreateConfig(),
         brokerSessionService.getLatestAccount(),
         prisma.tradingSession.findUnique({ where: { tradingDate: clock.tradingDate } }),
@@ -109,22 +144,41 @@ export function createApiRouter(deps: ApiDependencies): Router {
           where: { status: { in: ['OPEN', 'CLOSING'] } },
           orderBy: { entryTime: 'asc' },
         }),
-        prisma.candle.findMany({
-          where: {
-            tradingDate: clock.tradingDate,
-            exchange: configExchangeFallback(wsClient),
-          },
-          orderBy: { bucketTime: 'asc' },
-          take: 450,
-        }).catch(() => []),
+        prisma.candle
+          .findMany({
+            where: { tradingDate: clock.tradingDate, exchange: 'BSE', token: '1' },
+            orderBy: { bucketTime: 'asc' },
+            take: 450,
+          })
+          .catch(() => []),
+        prisma.candle
+          .findMany({
+            where: { tradingDate: clock.tradingDate, exchange: 'NSE', token: '26000' },
+            orderBy: { bucketTime: 'asc' },
+            take: 450,
+          })
+          .catch(() => []),
+        prisma.tradeRecord
+          .findMany({ where: { tradingDate: clock.tradingDate } })
+          .catch(() => []),
         prisma.executionLog.findMany({
           orderBy: { createdAt: 'desc' },
           take: 80,
         }),
       ]);
 
-      const indexTick = wsClient.getLatestTick(config.underlyingExchange, config.underlyingToken);
-      const strategyState = strategyEngine.getStrategy().getState();
+      const sensexTick = wsClient.getLatestTick(config.underlyingExchange, config.underlyingToken);
+      const niftyTick = wsClient.getLatestTick('NSE', '26000');
+
+      const squeezeState = strategyEngine.getStrategy('SENSEX_SQUEEZE').getState();
+      const expiryStrat = strategyEngine.getExpiryStrategy();
+      const expiryState = expiryStrat.getState();
+      const expiryLevels = expiryStrat.getLevels();
+      const niftyStrat = strategyEngine.getNiftyStrategy();
+      const niftyState = niftyStrat.getState();
+      const niftyLevels = niftyStrat.getLevels();
+
+      const allConfigs = extractStrategyConfigs(config);
 
       const serializedPositions = openPositions.map((p) => {
         const liveTick = wsClient.getLatestTick(p.exchange, p.token);
@@ -133,6 +187,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
         const unrealized = ltp.minus(avgEntry).mul(p.quantity);
         return {
           id: p.id,
+          strategyId: p.strategyId || 'SENSEX_SQUEEZE',
           exchange: p.exchange,
           token: p.token,
           tradingSymbol: p.tradingSymbol,
@@ -156,11 +211,104 @@ export function createApiRouter(deps: ApiDependencies): Router {
         };
       });
 
+      const formatCandles = (rows: typeof sensexCandlesRaw) =>
+        rows.map((c) => ({
+          time: c.bucketTime,
+          open: Number(d(c.open).toFixed(2)),
+          high: Number(d(c.high).toFixed(2)),
+          low: Number(d(c.low).toFixed(2)),
+          close: Number(d(c.close).toFixed(2)),
+          volume: Number(c.volume),
+        }));
+
+      const sensexCandles = formatCandles(sensexCandlesRaw);
+      const niftyCandles = formatCandles(niftyCandlesRaw);
+
+      const buildStrategyDashboard = (sid: ManagedStrategyId) => {
+        const meta = STRATEGY_META[sid];
+        const stCfg = allConfigs[sid];
+        const stState =
+          sid === 'SENSEX_SQUEEZE'
+            ? squeezeState
+            : sid === 'SENSEX_EXPIRY'
+              ? expiryState
+              : niftyState;
+        const stPositions = serializedPositions.filter((p) => p.strategyId === sid);
+        const stUnrealized = stPositions.reduce((acc, p) => acc.plus(d(p.unrealizedPnl)), d(0));
+        const stRealized = todayTrades
+          .filter((t) => (t.strategyId || 'SENSEX_SQUEEZE') === sid)
+          .reduce((acc, t) => acc.plus(d(t.netPnl)), d(0));
+        const stPrimary = stPositions[0] ?? null;
+        const idxTick = sid === 'NIFTY_INTRADAY' ? niftyTick : sensexTick;
+
+        return {
+          id: sid,
+          name: meta.name,
+          shortName: meta.shortName,
+          subtitle: meta.subtitle,
+          exchange: meta.exchange,
+          underlyingExchange: meta.underlyingExchange,
+          underlyingSymbol: meta.underlyingSymbol,
+          underlyingToken: meta.underlyingToken,
+          enabled: stCfg.enabled,
+          config: stCfg,
+          kpis: {
+            indexLtp: idxTick ? idxTick.ltp.toFixed(2) : null,
+            openingReference: stState.openingReference
+              ? stState.openingReference.toFixed(2)
+              : sid === 'SENSEX_SQUEEZE' && todaySession?.openingReference
+                ? d(todaySession.openingReference).toFixed(2)
+                : null,
+            strategyTriggers: stState.triggerSummary,
+            strategyStatus: stState.status,
+            positionCount: stPositions.length,
+            optionEntry: stPrimary ? stPrimary.avgEntryPrice : null,
+            optionLtp: stPrimary ? stPrimary.liveLtp : null,
+            initialSl: stPrimary ? stPrimary.initialSlPrice : null,
+            activeSl: stPrimary ? stPrimary.activeSlPrice : null,
+            targetPrice: stPrimary ? stPrimary.targetPrice : null,
+            breakevenTrigger: stPrimary ? stPrimary.breakevenTriggerPrice : null,
+            breakevenActivated: stPrimary ? stPrimary.breakevenActivated : false,
+            combinedUnrealizedPnl: stUnrealized.toFixed(2),
+            realizedDailyPnl: stRealized.toFixed(2),
+          },
+          squeezeRange:
+            sid === 'SENSEX_SQUEEZE' && squeezeState.activeSqueezeRange
+              ? {
+                  rangeStartTime: squeezeState.activeSqueezeRange.rangeStartTime,
+                  rangeEndTime: squeezeState.activeSqueezeRange.rangeEndTime,
+                  rangeHigh: Number(squeezeState.activeSqueezeRange.rangeHigh.toFixed(2)),
+                  rangeLow: Number(squeezeState.activeSqueezeRange.rangeLow.toFixed(2)),
+                  rangeWidth: squeezeState.activeSqueezeRange.rangeWidth.toFixed(2),
+                  referenceLevel: squeezeState.activeSqueezeRange.referenceLevel.toFixed(2),
+                  squeezeThreshold: squeezeState.activeSqueezeRange.squeezeThreshold.toFixed(2),
+                  signalCandleTime: squeezeState.activeSqueezeRange.signalCandleTime,
+                  entryTargetTime: squeezeState.activeSqueezeRange.entryTargetTime,
+                }
+              : null,
+          levels:
+            sid === 'SENSEX_EXPIRY'
+              ? expiryLevels
+              : sid === 'NIFTY_INTRADAY'
+                ? niftyLevels
+                : null,
+          positions: stPositions,
+          candles: sid === 'NIFTY_INTRADAY' ? niftyCandles : sensexCandles,
+          markers: stState.markers,
+        };
+      };
+
+      const strategies = [
+        buildStrategyDashboard('SENSEX_SQUEEZE'),
+        buildStrategyDashboard('SENSEX_EXPIRY'),
+        buildStrategyDashboard('NIFTY_INTRADAY'),
+      ];
+
       const combinedUnrealized = serializedPositions.reduce(
         (acc, p) => acc.plus(d(p.unrealizedPnl)),
         d(0)
       );
-
+      const totalRealizedDaily = todayTrades.reduce((acc, t) => acc.plus(d(t.netPnl)), d(0));
       const primaryPos = serializedPositions[0] ?? null;
 
       res.json({
@@ -175,17 +323,43 @@ export function createApiRouter(deps: ApiDependencies): Router {
           exchange: config.underlyingExchange,
           symbol: config.underlyingSymbol,
           token: config.underlyingToken,
-          ltp: indexTick ? indexTick.ltp.toFixed(2) : null,
+          ltp: sensexTick ? sensexTick.ltp.toFixed(2) : null,
+        },
+        markets: {
+          sensex: {
+            exchange: 'BSE',
+            token: '1',
+            symbol: 'SENSEX',
+            ltp: sensexTick ? sensexTick.ltp.toFixed(2) : null,
+            open: squeezeState.openingReference
+              ? squeezeState.openingReference.toFixed(2)
+              : todaySession?.openingReference
+                ? d(todaySession.openingReference).toFixed(2)
+                : null,
+            prevDayHigh: expiryLevels.prevDayHigh,
+            prevDayLow: expiryLevels.prevDayLow,
+            isExpiryDay: expiryLevels.isExpiryDay,
+            nearestExpiryDate: expiryLevels.nearestExpiryDate,
+          },
+          nifty: {
+            exchange: 'NSE',
+            token: '26000',
+            symbol: 'NIFTY 50',
+            ltp: niftyTick ? niftyTick.ltp.toFixed(2) : null,
+            open: niftyLevels.open0915,
+            ceTrigger: niftyLevels.ceTrigger,
+            peTrigger: niftyLevels.peTrigger,
+          },
         },
         kpis: {
-          indexLtp: indexTick ? indexTick.ltp.toFixed(2) : null,
-          openingReference: strategyState.openingReference
-            ? strategyState.openingReference.toFixed(2)
+          indexLtp: sensexTick ? sensexTick.ltp.toFixed(2) : null,
+          openingReference: squeezeState.openingReference
+            ? squeezeState.openingReference.toFixed(2)
             : todaySession?.openingReference
               ? d(todaySession.openingReference).toFixed(2)
               : null,
-          strategyTriggers: strategyState.triggerSummary,
-          strategyStatus: strategyState.status,
+          strategyTriggers: squeezeState.triggerSummary,
+          strategyStatus: squeezeState.status,
           positionCount: serializedPositions.length,
           optionEntry: primaryPos ? primaryPos.avgEntryPrice : null,
           optionLtp: primaryPos ? primaryPos.liveLtp : null,
@@ -193,31 +367,15 @@ export function createApiRouter(deps: ApiDependencies): Router {
           activeSl: primaryPos ? primaryPos.activeSlPrice : null,
           targetPrice: primaryPos ? primaryPos.targetPrice : null,
           combinedUnrealizedPnl: combinedUnrealized.toFixed(2),
-          realizedDailyPnl: todaySession ? d(todaySession.netPnl).toFixed(2) : '0.00',
+          realizedDailyPnl: todaySession
+            ? d(todaySession.netPnl).toFixed(2)
+            : totalRealizedDaily.toFixed(2),
         },
-        squeezeRange: strategyState.activeSqueezeRange
-          ? {
-              rangeStartTime: strategyState.activeSqueezeRange.rangeStartTime,
-              rangeEndTime: strategyState.activeSqueezeRange.rangeEndTime,
-              rangeHigh: Number(strategyState.activeSqueezeRange.rangeHigh.toFixed(2)),
-              rangeLow: Number(strategyState.activeSqueezeRange.rangeLow.toFixed(2)),
-              rangeWidth: strategyState.activeSqueezeRange.rangeWidth.toFixed(2),
-              referenceLevel: strategyState.activeSqueezeRange.referenceLevel.toFixed(2),
-              squeezeThreshold: strategyState.activeSqueezeRange.squeezeThreshold.toFixed(2),
-              signalCandleTime: strategyState.activeSqueezeRange.signalCandleTime,
-              entryTargetTime: strategyState.activeSqueezeRange.entryTargetTime,
-            }
-          : null,
+        squeezeRange: strategies[0].squeezeRange,
+        strategies,
         positions: serializedPositions,
-        candles: candles.map((c) => ({
-          time: c.bucketTime,
-          open: Number(d(c.open).toFixed(2)),
-          high: Number(d(c.high).toFixed(2)),
-          low: Number(d(c.low).toFixed(2)),
-          close: Number(d(c.close).toFixed(2)),
-          volume: Number(c.volume),
-        })),
-        markers: strategyState.markers,
+        candles: sensexCandles,
+        markers: squeezeState.markers,
         logs: logs.map((l) => ({
           id: l.id,
           level: l.level,
@@ -508,6 +666,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
           entriesEnabled: config.entriesEnabled,
           sessionLocked: config.sessionLocked,
           strategyConfirmations: config.strategyConfirmations,
+          strategyConfigs: extractStrategyConfigs(config),
         },
         broker: {
           status: brokerAccount?.isConnected ? 'CONNECTED' : 'DISCONNECTED',
@@ -545,6 +704,24 @@ export function createApiRouter(deps: ApiDependencies): Router {
         return;
       }
 
+      const existingStratConfigs = extractStrategyConfigs(current);
+      const mergedStratConfigs = input.strategyConfigs
+        ? {
+            SENSEX_SQUEEZE: {
+              ...existingStratConfigs.SENSEX_SQUEEZE,
+              ...(input.strategyConfigs.SENSEX_SQUEEZE ?? {}),
+            },
+            SENSEX_EXPIRY: {
+              ...existingStratConfigs.SENSEX_EXPIRY,
+              ...(input.strategyConfigs.SENSEX_EXPIRY ?? {}),
+            },
+            NIFTY_INTRADAY: {
+              ...existingStratConfigs.NIFTY_INTRADAY,
+              ...(input.strategyConfigs.NIFTY_INTRADAY ?? {}),
+            },
+          }
+        : existingStratConfigs;
+
       const updated = await prisma.tradingConfig.update({
         where: { id: 1 },
         data: {
@@ -571,6 +748,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
             input.strategyConfirmations !== undefined
               ? (input.strategyConfirmations as object)
               : (current.strategyConfirmations as object),
+          strategyConfigs: mergedStratConfigs as object,
         },
       });
 
@@ -669,35 +847,42 @@ export function createApiRouter(deps: ApiDependencies): Router {
       }
 
       const direction = req.query.direction === 'PE' ? 'PE' : 'CE';
+      const rawStrat = String(req.query.strategyId ?? 'SENSEX_SQUEEZE').toUpperCase();
+      const strategyId: ManagedStrategyId =
+        rawStrat === 'SENSEX_EXPIRY' || rawStrat === 'NIFTY_INTRADAY'
+          ? (rawStrat as ManagedStrategyId)
+          : 'SENSEX_SQUEEZE';
       const config = await strategyEngine.getOrCreateConfig();
+      const meta = STRATEGY_META[strategyId];
+      const stratCfg = extractStrategyConfigs(config)[strategyId];
 
       const [limits, indexQuote] = await Promise.all([
         zebuClient.getLimits(),
-        zebuClient.getQuotes(config.underlyingExchange, config.underlyingToken),
+        zebuClient.getQuotes(meta.underlyingExchange, meta.underlyingToken),
       ]);
 
-      const strikeCount = (config.multiStrikeEnabled ? config.strikeCount : 1) as StrikeCount;
-      const atmStrike = computeAtmStrike(indexQuote.ltp, config.strikeStep);
+      const strikeCount = stratCfg.strikeCount as StrikeCount;
+      const atmStrike = computeAtmStrike(indexQuote.ltp, meta.strikeStep);
       const slots = buildStrikePattern({
         atmStrike,
-        strikeStep: config.strikeStep,
+        strikeStep: meta.strikeStep,
         optionType: direction,
         strikeCount,
       });
 
       const quotes = await strategyEngine.resolveStrikeQuotes(
-        config.exchange,
-        config.underlyingSymbol,
+        meta.exchange,
+        meta.underlyingSymbol,
         direction,
         slots
       );
 
       const plan = calculateCapitalAllocation({
         availableBalance: limits.availableMargin,
-        capitalPercent: d(config.capitalPercent),
-        allocationMode: config.allocationMode,
-        fixedLots: config.fixedLots,
-        multiStrikeEnabled: config.multiStrikeEnabled,
+        capitalPercent: d(stratCfg.capitalPercent),
+        allocationMode: stratCfg.allocationMode,
+        fixedLots: stratCfg.fixedLots,
+        multiStrikeEnabled: strikeCount > 1,
         strikeCount,
         optionType: direction,
         entryBufferPercent: d(config.entryBufferPercent),

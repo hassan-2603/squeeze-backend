@@ -158,6 +158,23 @@ export interface CandleBar {
 }
 
 export interface IBrokerClient {
+  isAuthenticated?(): boolean;
+  getTimePriceSeries?(params: {
+    exchange: string;
+    token: string;
+    startEpochSec: number;
+    endEpochSec: number;
+    intervalMinutes?: number;
+  }): Promise<
+    Array<{
+      bucketTime: number;
+      open: Decimal;
+      high: Decimal;
+      low: Decimal;
+      close: Decimal;
+      volume: number;
+    }>
+  >;
   getLimits(): Promise<ZebuLimitsSnapshot>;
   getSecurityInfo(exchange: string, token: string): Promise<ZebuSecurityInfo>;
   getQuotes(exchange: string, token: string): Promise<ZebuQuote>;

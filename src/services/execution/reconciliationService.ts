@@ -40,7 +40,7 @@ export class ReconciliationService {
     private readonly broker: IBrokerClient,
     private readonly wsClient: ZebuMarketWsClient,
     private readonly executionEngine: ExecutionEngine,
-    private readonly getStrategy: () => IStrategy
+    private readonly getStrategy: (strategyId?: string) => IStrategy
   ) {}
 
   setOnReconciled(cb: () => void): void {
@@ -194,6 +194,8 @@ export class ReconciliationService {
         if (!brokerPos || brokerPos.netqty <= 0) continue;
 
         const firstSlice = slices[0];
+        const sliceStrategyId = firstSlice.strategyId || 'SENSEX_SQUEEZE';
+        const contractStrategy = this.getStrategy(sliceStrategyId);
         let position = await prisma.position.findFirst({
           where: {
             exchange: firstSlice.exchange,
@@ -210,7 +212,7 @@ export class ReconciliationService {
           ? brokerPos.daybuyavgprc
           : d(firstSlice.avgFillPrice ?? firstSlice.limitPrice ?? 0);
 
-        const { initialSl, targetPrice, breakevenTrigger } = strategy.computeInitialSl(avgEntry);
+        const { initialSl, targetPrice, breakevenTrigger } = contractStrategy.computeInitialSl(avgEntry);
         const liveLtp = brokerPos.lp.gt(0) ? brokerPos.lp : avgEntry;
 
         if (!position) {
@@ -233,6 +235,7 @@ export class ReconciliationService {
 
           position = await prisma.position.create({
             data: {
+              strategyId: sliceStrategyId,
               sessionId,
               tradingDate,
               exchange: firstSlice.exchange,
@@ -265,7 +268,7 @@ export class ReconciliationService {
           });
 
           this.wsClient.subscribe([{ exchange: position.exchange, token: position.token }]);
-          strategy.setLifecycleState?.('POSITION_OPEN');
+          contractStrategy.setLifecycleState?.('POSITION_OPEN');
           summary.positionsPromoted += 1;
 
           await executionLogger.risk(
@@ -362,9 +365,13 @@ export class ReconciliationService {
             `Verified broker-side close for ${pos.tradingSymbol} @ ₹${exitPrice.toFixed(2)} (PositionBook netqty=0).`
           );
 
-          const remainingOpen = await prisma.position.count({ where: { status: 'OPEN' } });
-          if (remainingOpen === 0) {
-            strategy.markDayCompleted?.('Day completed via EXCHANGE_SL_LMT_TRIGGERED');
+          const remainingForStrategy = await prisma.position.count({
+            where: { status: 'OPEN', strategyId: pos.strategyId },
+          });
+          if (remainingForStrategy === 0) {
+            this.getStrategy(pos.strategyId).markDayCompleted?.(
+              'Day completed via EXCHANGE_SL_LMT_TRIGGERED'
+            );
           }
         }
       }
