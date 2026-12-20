@@ -5,6 +5,7 @@ import { getIstDateString } from '../../utils/clock.js';
 import { ZebuMyntClient } from '../broker/zebuClient.js';
 import { ZebuMarketWsClient } from '../broker/zebuWsClient.js';
 import { BrokerSessionService } from '../broker/brokerSessionService.js';
+import { StrategyBrokerAuthService } from '../broker/strategyBrokerAuthService.js';
 import { ReconciliationService } from '../execution/reconciliationService.js';
 import { StrategyEngine } from '../strategy/strategyEngine.js';
 import { SensexSqueezeEverydayStrategy } from '../strategy/sensexSqueezeEverydayStrategy.js';
@@ -26,8 +27,18 @@ export async function runStartupRecovery(deps: {
   brokerSessionService: BrokerSessionService;
   reconciliationService: ReconciliationService;
   strategyEngine: StrategyEngine;
+  dedicatedAuths?: StrategyBrokerAuthService[];
+  dedicatedReconcilers?: ReconciliationService[];
 }): Promise<void> {
-  const { zebuClient, wsClient, brokerSessionService, reconciliationService, strategyEngine } = deps;
+  const {
+    zebuClient,
+    wsClient,
+    brokerSessionService,
+    reconciliationService,
+    strategyEngine,
+    dedicatedAuths = [],
+    dedicatedReconcilers = [],
+  } = deps;
 
   const config = await strategyEngine.getOrCreateConfig();
   wsClient.setTrackedIndex(
@@ -157,10 +168,29 @@ export async function runStartupRecovery(deps: {
     strategyEngine.getNiftyStrategy().markDayCompleted('Day already completed (restored from PostgreSQL)');
   }
 
-  // Always start authoritative IST server clock & reconciliation loop
+  // Always start authoritative IST server clock & reconciliation loops
   await strategyEngine.refreshOpenPositionsCache();
   strategyEngine.startServerLoop();
   reconciliationService.startLoop();
+  for (const dr of dedicatedReconcilers) {
+    dr.startLoop();
+  }
+
+  // Auto-restore dedicated strategy Zebu QuickAuth sessions (if unexpired) without touching main account
+  for (const auth of dedicatedAuths) {
+    try {
+      const restored = await auth.getActiveSession();
+      if (restored) {
+        await auth.testAndRefreshMargin().catch(() => null);
+        await executionLogger.info(
+          'RECOVERY',
+          `[${auth.strategyId}] Auto-restored dedicated Zebu MYNT session (${maskSecret(restored.bundle.uid)}).`
+        );
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
 
   // Auto-restore active Fernet-encrypted QuickAuth session if now_utc < expires_at
   const active = await brokerSessionService.getActiveSession();

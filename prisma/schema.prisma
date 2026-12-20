@@ -87,7 +87,7 @@ enum LogLevel {
 model BrokerAccount {
   id                     String                 @id @default(cuid())
   brokerName             String                 @default("Zebu MYNT")
-  clientId               String                 @unique
+  clientId               String
   accountId              String
   clientName             String?
   vendorCode             String
@@ -112,6 +112,8 @@ model BrokerAccount {
   createdAt              DateTime               @default(now())
   updatedAt              DateTime               @updatedAt
 
+  @@unique([brokerName, clientId])
+  @@index([brokerName])
   @@map("broker_accounts")
 }
 

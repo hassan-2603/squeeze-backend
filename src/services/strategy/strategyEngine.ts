@@ -13,6 +13,10 @@ import {
   StrikeQuoteInput,
 } from '../allocation/capitalAllocator.js';
 import { ExecutionEngine } from '../execution/executionEngine.js';
+import {
+  DedicatedStrategyId,
+  StrategyBrokerAuthService,
+} from '../broker/strategyBrokerAuthService.js';
 import { executionLogger } from '../logging/executionLogger.js';
 import { IStrategy, StrategyExitInstruction, StrategySignal } from './strategyInterface.js';
 import { SensexSqueezeEverydayStrategy } from './sensexSqueezeEverydayStrategy.js';
@@ -39,15 +43,59 @@ export class StrategyEngine {
   private openPositionsByKey = new Map<string, Position[]>();
   private lastPositionDbFlushMs = new Map<string, number>();
 
+  private dedicatedBackends?: Record<
+    DedicatedStrategyId,
+    { auth: StrategyBrokerAuthService; executionEngine: ExecutionEngine }
+  >;
+
   constructor(
     private readonly broker: IBrokerClient,
     private readonly wsClient: ZebuMarketWsClient,
     private readonly executionEngine: ExecutionEngine,
-    strategy?: IStrategy
+    strategy?: IStrategy,
+    dedicatedBackends?: Record<
+      DedicatedStrategyId,
+      { auth: StrategyBrokerAuthService; executionEngine: ExecutionEngine }
+    >
   ) {
     this.strategy = strategy ?? new SensexSqueezeEverydayStrategy();
     this.expiryStrategy = new SensexExpiryIntradayStrategy();
     this.niftyStrategy = new NiftyIntradayStrategy();
+    this.dedicatedBackends = dedicatedBackends;
+  }
+
+  getDedicatedAuth(strategyId: DedicatedStrategyId): StrategyBrokerAuthService | null {
+    return this.dedicatedBackends?.[strategyId]?.auth ?? null;
+  }
+
+  getExecutionEngineForStrategy(strategyId: string): ExecutionEngine {
+    if (strategyId === 'SENSEX_EXPIRY' || strategyId === 'NIFTY_INTRADAY') {
+      const dedicated = this.dedicatedBackends?.[strategyId];
+      if (!dedicated) {
+        throw new Error(`Dedicated execution engine is not configured for ${strategyId}.`);
+      }
+      return dedicated.executionEngine;
+    }
+    return this.executionEngine;
+  }
+
+  private async getAuthorizedOrderBroker(strategyId: ManagedStrategyId): Promise<IBrokerClient> {
+    if (strategyId === 'SENSEX_EXPIRY' || strategyId === 'NIFTY_INTRADAY') {
+      const dedicated = this.dedicatedBackends?.[strategyId];
+      if (!dedicated) {
+        throw new Error(
+          `Connect a dedicated Zebu MYNT account inside ${STRATEGY_META[strategyId].shortName} before starting LIVE mode.`
+        );
+      }
+      const active = await dedicated.auth.getActiveSession();
+      if (!active) {
+        throw new Error(
+          `Connect a dedicated Zebu MYNT account inside ${STRATEGY_META[strategyId].shortName} before starting LIVE mode.`
+        );
+      }
+      return dedicated.auth.getClient();
+    }
+    return this.broker;
   }
 
   invalidateConfigCache(): void {
@@ -415,12 +463,13 @@ export class StrategyEngine {
     const nowMs = Date.now();
     for (const pos of openPositions) {
       const strat = this.getStrategy(pos.strategyId);
+      const posExecEngine = this.getExecutionEngineForStrategy(pos.strategyId);
       const avgEntry = d(pos.avgEntryPrice);
       const unrealized = tick.ltp.minus(avgEntry).mul(pos.quantity).toDecimalPlaces(4);
 
       // 1. Backup Option Stop-Loss check (immediate exit before any DB write)
       // Strict rule: SL does NOT apply while any pending BUY quantity for this contract is still unbought
-      const hasPendingBuy = this.executionEngine.hasPendingBuyForContract(
+      const hasPendingBuy = posExecEngine.hasPendingBuyForContract(
         pos.exchange,
         pos.tradingSymbol
       );
@@ -473,7 +522,11 @@ export class StrategyEngine {
         });
 
         if (ratchet) {
-          await this.executionEngine.ratchetExchangeSl({
+          if (pos.strategyId === 'SENSEX_EXPIRY' || pos.strategyId === 'NIFTY_INTRADAY') {
+            const active = await this.dedicatedBackends?.[pos.strategyId]?.auth.getActiveSession();
+            if (!active) continue;
+          }
+          await posExecEngine.ratchetExchangeSl({
             position: pos,
             newExactSl: ratchet.newSl,
             isBreakeven: ratchet.isBreakeven,
@@ -553,8 +606,12 @@ export class StrategyEngine {
         return;
       }
 
-      // Always read live Zebu available margin at execution time (ZERO hardcoded capital)
-      const limits = await this.broker.getLimits();
+      // Strictly verify & use THIS strategy's own Zebu session (NEVER falls back to main website account!)
+      const orderBroker = await this.getAuthorizedOrderBroker(strategyId);
+      const execEngine = this.getExecutionEngineForStrategy(strategyId);
+
+      // Always read live Zebu available margin from THIS strategy's dedicated account (ZERO hardcoded capital)
+      const limits = await orderBroker.getLimits();
       const availableBalance = limits.availableMargin;
 
       const strikeCount = stratCfg.strikeCount as StrikeCount;
@@ -642,7 +699,7 @@ export class StrategyEngine {
         });
       }
 
-      const result = await this.executionEngine.executeMultiStrikeEntry({
+      const result = await execEngine.executeMultiStrikeEntry({
         strategyId,
         sessionId: session.id,
         signalId: signal.signalId,
@@ -756,6 +813,7 @@ export class StrategyEngine {
   }
 
   private async exitPositionWithRetry(params: {
+    strategyId: string;
     positionId: string;
     tradingSymbol: string;
     purpose: 'TIME_EXIT' | 'STRATEGY_EXIT' | 'EMERGENCY_EXIT';
@@ -763,12 +821,21 @@ export class StrategyEngine {
     maxAttempts?: number;
   }): Promise<void> {
     const maxAttempts = params.maxAttempts ?? 3;
+    const execEngine = this.getExecutionEngineForStrategy(params.strategyId);
+    if (params.strategyId === 'SENSEX_EXPIRY' || params.strategyId === 'NIFTY_INTRADAY') {
+      const active = await this.dedicatedBackends?.[params.strategyId]?.auth.getActiveSession();
+      if (!active) {
+        throw new Error(
+          `Cannot exit ${params.tradingSymbol}: dedicated Zebu account for ${params.strategyId} is disconnected.`
+        );
+      }
+    }
     // Hold exit lock across all retry attempts (including sleep) so reconciliation never re-places SL mid-retry
-    await this.executionEngine.withExitLock(async () => {
+    await execEngine.withExitLock(async () => {
       let lastErr: unknown = null;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-          await this.executionEngine.exitPositionSafely({
+          await execEngine.exitPositionSafely({
             positionId: params.positionId,
             purpose: params.purpose,
             reason: params.reason,
@@ -809,6 +876,7 @@ export class StrategyEngine {
       const purpose = instruction.reason === 'TIME' ? 'TIME_EXIT' : 'STRATEGY_EXIT';
       for (const pos of openPositions) {
         await this.exitPositionWithRetry({
+          strategyId: pos.strategyId,
           positionId: pos.id,
           tradingSymbol: pos.tradingSymbol,
           purpose,
@@ -847,6 +915,7 @@ export class StrategyEngine {
     try {
       const pos = await prisma.position.findUnique({ where: { id: positionId } });
       await this.exitPositionWithRetry({
+        strategyId: pos?.strategyId ?? 'SENSEX_SQUEEZE',
         positionId,
         tradingSymbol: pos?.tradingSymbol ?? positionId,
         purpose: 'STRATEGY_EXIT',
@@ -889,6 +958,7 @@ export class StrategyEngine {
     let closedCount = 0;
     for (const pos of openPositions) {
       await this.exitPositionWithRetry({
+        strategyId: pos.strategyId,
         positionId: pos.id,
         tradingSymbol: pos.tradingSymbol,
         purpose: 'EMERGENCY_EXIT',

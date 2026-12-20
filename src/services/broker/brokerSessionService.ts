@@ -30,11 +30,12 @@ export class BrokerSessionService {
   ) {}
 
   /**
-   * Always selects the most recently updated broker_accounts row
-   * (ORDER BY updated_at DESC, id DESC LIMIT 1).
+   * Always selects the most recently updated main website broker_accounts row
+   * (strictly brokerName = 'Zebu MYNT', never touching dedicated strategy accounts).
    */
   async getLatestAccount(): Promise<BrokerAccount | null> {
     return prisma.brokerAccount.findFirst({
+      where: { brokerName: 'Zebu MYNT' },
       orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
     });
   }
@@ -121,7 +122,9 @@ export class BrokerSessionService {
     const vendorCode = params.vendorCode.trim();
     const imei = (params.imei || 'abc1234').trim() || 'abc1234';
 
-    const existing = await prisma.brokerAccount.findUnique({ where: { clientId } });
+    const existing = await prisma.brokerAccount.findUnique({
+      where: { brokerName_clientId: { brokerName: 'Zebu MYNT', clientId } },
+    });
 
     const encryptedPassword = params.password
       ? encryptSecret(params.password)
@@ -138,7 +141,7 @@ export class BrokerSessionService {
       : existing?.maskedBaseKey ?? '';
 
     return prisma.brokerAccount.upsert({
-      where: { clientId },
+      where: { brokerName_clientId: { brokerName: 'Zebu MYNT', clientId } },
       update: {
         vendorCode,
         imei,
@@ -176,7 +179,11 @@ export class BrokerSessionService {
     imei?: string;
   }): Promise<BrokerStatusDto> {
     const latest = params.clientId
-      ? await prisma.brokerAccount.findUnique({ where: { clientId: params.clientId.trim() } })
+      ? await prisma.brokerAccount.findUnique({
+          where: {
+            brokerName_clientId: { brokerName: 'Zebu MYNT', clientId: params.clientId.trim() },
+          },
+        })
       : await this.getLatestAccount();
 
     const clientId = (params.clientId ?? latest?.clientId ?? '').trim();
@@ -230,7 +237,7 @@ export class BrokerSessionService {
     const expiresAt = computeNextSixAmIstUtc(nowUtc);
 
     await prisma.brokerAccount.update({
-      where: { clientId },
+      where: { brokerName_clientId: { brokerName: 'Zebu MYNT', clientId } },
       data: {
         accountId: authRes.actid,
         clientName: authRes.uname ?? undefined,

@@ -8,6 +8,10 @@ import { SensexSqueezeEverydayStrategy } from './services/strategy/sensexSqueeze
 import { zebuClient } from './services/broker/zebuClient.js';
 import { zebuWsClient } from './services/broker/zebuWsClient.js';
 import { BrokerSessionService } from './services/broker/brokerSessionService.js';
+import {
+  DedicatedStrategyId,
+  StrategyBrokerAuthService,
+} from './services/broker/strategyBrokerAuthService.js';
 import { ExecutionEngine } from './services/execution/executionEngine.js';
 import { ReconciliationService } from './services/execution/reconciliationService.js';
 import { StrategyEngine } from './services/strategy/strategyEngine.js';
@@ -38,19 +42,78 @@ realtimeWsHub.attach(server);
 
 const brokerSessionService = new BrokerSessionService(zebuClient, zebuWsClient);
 
-const executionEngine = new ExecutionEngine(zebuClient, {
+const broadcastOrderPositionCallbacks = {
   onOrderUpdated: () => realtimeWsHub.broadcast({ type: 'ORDERS_UPDATE', payload: { ts: Date.now() } }),
   onPositionUpdated: () =>
     realtimeWsHub.broadcast({ type: 'POSITIONS_UPDATE', payload: { ts: Date.now() } }),
-});
+};
 
-const strategyEngine = new StrategyEngine(zebuClient, zebuWsClient, executionEngine);
+const executionEngine = new ExecutionEngine(zebuClient, broadcastOrderPositionCallbacks);
+
+// Completely isolated Zebu QuickAuth + ExecutionEngine instances ONLY for SENSEX_EXPIRY and NIFTY_INTRADAY
+const expiryBrokerAuth = new StrategyBrokerAuthService('SENSEX_EXPIRY');
+const niftyBrokerAuth = new StrategyBrokerAuthService('NIFTY_INTRADAY');
+const expiryExecutionEngine = new ExecutionEngine(
+  expiryBrokerAuth.getClient(),
+  broadcastOrderPositionCallbacks
+);
+const niftyExecutionEngine = new ExecutionEngine(
+  niftyBrokerAuth.getClient(),
+  broadcastOrderPositionCallbacks
+);
+
+const dedicatedBackends: Record<
+  DedicatedStrategyId,
+  { auth: StrategyBrokerAuthService; executionEngine: ExecutionEngine }
+> = {
+  SENSEX_EXPIRY: { auth: expiryBrokerAuth, executionEngine: expiryExecutionEngine },
+  NIFTY_INTRADAY: { auth: niftyBrokerAuth, executionEngine: niftyExecutionEngine },
+};
+
+const strategyEngine = new StrategyEngine(
+  zebuClient,
+  zebuWsClient,
+  executionEngine,
+  undefined,
+  dedicatedBackends
+);
+
+// Main ReconciliationService strictly scoped to SENSEX_SQUEEZE & main website Zebu account
 const reconciliationService = new ReconciliationService(
   zebuClient,
   zebuWsClient,
   executionEngine,
-  (strategyId) => strategyEngine.getStrategy(strategyId)
+  (strategyId) => strategyEngine.getStrategy(strategyId),
+  { strategyId: 'SENSEX_SQUEEZE' }
 );
+
+// Dedicated isolated ReconciliationServices for SENSEX_EXPIRY and NIFTY_INTRADAY (never fall back to main!)
+const expiryReconciliationService = new ReconciliationService(
+  expiryBrokerAuth.getClient(),
+  zebuWsClient,
+  expiryExecutionEngine,
+  (strategyId) => strategyEngine.getStrategy(strategyId),
+  {
+    strategyId: 'SENSEX_EXPIRY',
+    ensureActiveSession: async () => Boolean(await expiryBrokerAuth.getActiveSession()),
+  }
+);
+const niftyReconciliationService = new ReconciliationService(
+  niftyBrokerAuth.getClient(),
+  zebuWsClient,
+  niftyExecutionEngine,
+  (strategyId) => strategyEngine.getStrategy(strategyId),
+  {
+    strategyId: 'NIFTY_INTRADAY',
+    ensureActiveSession: async () => Boolean(await niftyBrokerAuth.getActiveSession()),
+  }
+);
+
+const onAnyReconciled = () => {
+  void strategyEngine.refreshOpenPositionsCache();
+  realtimeWsHub.broadcast({ type: 'ORDERS_UPDATE', payload: { ts: Date.now() } });
+  realtimeWsHub.broadcast({ type: 'POSITIONS_UPDATE', payload: { ts: Date.now() } });
+};
 
 const broadcastState = () => {
   realtimeWsHub.broadcast({
@@ -64,11 +127,9 @@ const broadcastState = () => {
 };
 
 strategyEngine.setOnStateChanged(broadcastState);
-reconciliationService.setOnReconciled(() => {
-  void strategyEngine.refreshOpenPositionsCache();
-  realtimeWsHub.broadcast({ type: 'ORDERS_UPDATE', payload: { ts: Date.now() } });
-  realtimeWsHub.broadcast({ type: 'POSITIONS_UPDATE', payload: { ts: Date.now() } });
-});
+reconciliationService.setOnReconciled(onAnyReconciled);
+expiryReconciliationService.setOnReconciled(onAnyReconciled);
+niftyReconciliationService.setOnReconciled(onAnyReconciled);
 
 // Self-healing 1-minute SENSEX (BSE|1) & NIFTY (NSE|26000) candle backfill from Zebu TPSeries on NorenWSTP connect/reconnect
 async function backfillTodayIndexCandles(): Promise<void> {
@@ -254,6 +315,14 @@ const apiRouter = createApiRouter({
   reconciliationService,
   strategyEngine,
   broadcastState,
+  dedicatedAuths: {
+    SENSEX_EXPIRY: expiryBrokerAuth,
+    NIFTY_INTRADAY: niftyBrokerAuth,
+  },
+  dedicatedReconcilers: {
+    SENSEX_EXPIRY: expiryReconciliationService,
+    NIFTY_INTRADAY: niftyReconciliationService,
+  },
 });
 
 app.use('/api', apiRouter);
@@ -267,6 +336,8 @@ server.listen(env.PORT, () => {
     brokerSessionService,
     reconciliationService,
     strategyEngine,
+    dedicatedAuths: [expiryBrokerAuth, niftyBrokerAuth],
+    dedicatedReconcilers: [expiryReconciliationService, niftyReconciliationService],
   }).catch((err) => {
     console.error('[Startup Recovery] Non-fatal error (verify PostgreSQL DATABASE_URL):', err);
   });

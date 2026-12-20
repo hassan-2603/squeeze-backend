@@ -36,12 +36,22 @@ export class ReconciliationService {
   private isRunning = false;
   private onReconciled?: () => void;
 
+  private readonly scopedStrategyId?: string;
+  private readonly ensureActiveSession?: () => Promise<boolean>;
+
   constructor(
     private readonly broker: IBrokerClient,
     private readonly wsClient: ZebuMarketWsClient,
     private readonly executionEngine: ExecutionEngine,
-    private readonly getStrategy: (strategyId?: string) => IStrategy
-  ) {}
+    private readonly getStrategy: (strategyId?: string) => IStrategy,
+    options?: {
+      strategyId?: string;
+      ensureActiveSession?: () => Promise<boolean>;
+    }
+  ) {
+    this.scopedStrategyId = options?.strategyId;
+    this.ensureActiveSession = options?.ensureActiveSession;
+  }
 
   setOnReconciled(cb: () => void): void {
     this.onReconciled = cb;
@@ -63,16 +73,18 @@ export class ReconciliationService {
   }
 
   private async tickLoop(): Promise<void> {
+    const strategyWhere = this.scopedStrategyId ? { strategyId: this.scopedStrategyId } : {};
     const [pendingEntryCount, openPositionCount] = await Promise.all([
       prisma.orderSlice.count({
         where: {
+          ...strategyWhere,
           purpose: OrderPurpose.ENTRY,
           side: OrderSide.BUY,
           status: { in: [OrderStatus.SUBMITTED, OrderStatus.OPEN, OrderStatus.PARTIAL] },
         },
       }),
       prisma.position.count({
-        where: { status: 'OPEN' },
+        where: { ...strategyWhere, status: 'OPEN' },
       }),
     ]);
 
@@ -82,30 +94,33 @@ export class ReconciliationService {
   }
 
   async reconcileNow(): Promise<ReconciliationSummary> {
+    const emptySummary: ReconciliationSummary = {
+      ordersSynced: 0,
+      positionsPromoted: 0,
+      positionsClosedByBrokerSl: 0,
+      slDeltaQtyCovered: 0,
+      externalUnmatchedPositions: 0,
+    };
+
+    // Dedicated strategy reconcilers MUST verify their own active session (never fall back to main)
+    if (this.ensureActiveSession) {
+      const ok = await this.ensureActiveSession();
+      if (!ok) return emptySummary;
+    }
+
     // CRITICAL: Never race against an active multi-slice entry OR active exit!
     if (
       this.isRunning ||
       this.executionEngine.isEntryInProgress() ||
       this.executionEngine.isExitInProgress()
     ) {
-      return {
-        ordersSynced: 0,
-        positionsPromoted: 0,
-        positionsClosedByBrokerSl: 0,
-        slDeltaQtyCovered: 0,
-        externalUnmatchedPositions: 0,
-      };
+      return emptySummary;
     }
 
-    const closingCount = await prisma.position.count({ where: { status: 'CLOSING' } });
+    const strategyWhere = this.scopedStrategyId ? { strategyId: this.scopedStrategyId } : {};
+    const closingCount = await prisma.position.count({ where: { ...strategyWhere, status: 'CLOSING' } });
     if (closingCount > 0) {
-      return {
-        ordersSynced: 0,
-        positionsPromoted: 0,
-        positionsClosedByBrokerSl: 0,
-        slDeltaQtyCovered: 0,
-        externalUnmatchedPositions: 0,
-      };
+      return emptySummary;
     }
 
     this.isRunning = true;
@@ -130,6 +145,7 @@ export class ReconciliationService {
       // 1. Sync tracked OrderSlices against live Zebu OrderBook
       const trackedOrders = await prisma.orderSlice.findMany({
         where: {
+          ...strategyWhere,
           brokerOrderId: { not: null },
           status: {
             in: [
@@ -172,6 +188,7 @@ export class ReconciliationService {
       const todayIstStartUtc = new Date(`${tradingDate}T00:00:00+05:30`);
       const entrySlicesToday = await prisma.orderSlice.findMany({
         where: {
+          ...strategyWhere,
           purpose: OrderPurpose.ENTRY,
           side: OrderSide.BUY,
           filledQty: { gt: 0 },
@@ -198,6 +215,7 @@ export class ReconciliationService {
         const contractStrategy = this.getStrategy(sliceStrategyId);
         let position = await prisma.position.findFirst({
           where: {
+            ...strategyWhere,
             exchange: firstSlice.exchange,
             tradingSymbol: firstSlice.tradingSymbol,
             status: { in: ['OPEN', 'CLOSING'] },
@@ -335,7 +353,9 @@ export class ReconciliationService {
       }
 
       // 3. Detect open DB positions that were already closed on Zebu MYNT (e.g. SL-LMT triggered)
-      const openDbPositions = await prisma.position.findMany({ where: { status: 'OPEN' } });
+      const openDbPositions = await prisma.position.findMany({
+        where: { ...strategyWhere, status: 'OPEN' },
+      });
       for (const pos of openDbPositions) {
         const brokerPos = posByKey.get(`${pos.exchange}|${pos.tradingSymbol}`);
         const netQty = brokerPos ? brokerPos.netqty : 0;
@@ -379,10 +399,16 @@ export class ReconciliationService {
       // 4. Flag unrelated external broker positions ONLY for this strategy's exchange & underlying (e.g. BFO:SENSEX)
       //    Unrelated NFO/NSE/MCX holdings (like NIFTY options or stocks) in the same account are safely ignored.
       const cfg = await prisma.tradingConfig.findUnique({ where: { id: 1 } });
-      const targetExch = (cfg?.exchange ?? 'BFO').toUpperCase();
-      const targetSym = (cfg?.underlyingSymbol ?? 'SENSEX').toUpperCase();
+      const targetExch =
+        this.scopedStrategyId === 'NIFTY_INTRADAY'
+          ? 'NFO'
+          : (cfg?.exchange ?? 'BFO').toUpperCase();
+      const targetSym =
+        this.scopedStrategyId === 'NIFTY_INTRADAY'
+          ? 'NIFTY'
+          : (cfg?.underlyingSymbol ?? 'SENSEX').toUpperCase();
       const trackedOpenKeys = new Set(
-        (await prisma.position.findMany({ where: { status: 'OPEN' } })).map(
+        (await prisma.position.findMany({ where: { ...strategyWhere, status: 'OPEN' } })).map(
           (p) => `${p.exchange}|${p.tradingSymbol}`
         )
       );
