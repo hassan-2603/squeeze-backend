@@ -296,8 +296,11 @@ executionLogger.subscribe((entry) => {
   realtimeWsHub.broadcast({ type: 'LOG', payload: entry });
 });
 
-// Broadcast authoritative IST server clock every 1 second + Main-Account Auto-Login Scheduler
+// Broadcast authoritative IST server clock every 1 second + Main-Account Auto-Login & Data Refresh Scheduler
 let lastAutoLoginSlotKey = '';
+let autoLoginPendingForDate: string | null = null;
+let lastMarginRefreshSlotKey = '';
+
 setInterval(() => {
   const clock = getIstClock();
   realtimeWsHub.broadcast({
@@ -308,25 +311,69 @@ setInterval(() => {
     },
   });
 
-  // Main SENSEX Squeeze Zebu MYNT account automatic QuickAuth login at 00:40 IST & 08:50 IST
-  const is0040Slot = clock.hour === 0 && clock.minute === 40;
-  const is0850Slot = clock.hour === 8 && clock.minute === 50;
-  if (is0040Slot || is0850Slot) {
-    const slotKey = `${clock.tradingDate}:${String(clock.hour).padStart(2, '0')}:${String(clock.minute).padStart(2, '0')}`;
-    if (lastAutoLoginSlotKey !== slotKey) {
-      lastAutoLoginSlotKey = slotKey;
+  const hh = String(clock.hour).padStart(2, '0');
+  const mm = String(clock.minute).padStart(2, '0');
+  const slotKey = `${clock.tradingDate}:${hh}:${mm}`;
+
+  // 1. Main SENSEX Squeeze Zebu MYNT account automatic QuickAuth login at 08:45 AM IST sharp.
+  //    If 08:45 fails, automatically retry every 5 minutes (08:50, 08:55, 09:00, ...) until connected.
+  const isPrimary0845Slot = clock.hour === 8 && clock.minute === 45;
+  const isFiveMinRetrySlot =
+    autoLoginPendingForDate === clock.tradingDate &&
+    clock.minute % 5 === 0 &&
+    (clock.hour > 8 || (clock.hour === 8 && clock.minute >= 50)) &&
+    clock.hour < 16;
+
+  if ((isPrimary0845Slot || isFiveMinRetrySlot) && lastAutoLoginSlotKey !== slotKey) {
+    lastAutoLoginSlotKey = slotKey;
+
+    if (isPrimary0845Slot) {
+      autoLoginPendingForDate = clock.tradingDate;
+    }
+
+    if (isFiveMinRetrySlot && zebuClient.isAuthenticated()) {
+      // Already connected (e.g., user connected manually) — stop retrying
+      autoLoginPendingForDate = null;
+    } else {
+      const triggerLabel = isPrimary0845Slot ? 'IST_08:45' : `IST_RETRY_${hh}:${mm}`;
       void brokerSessionService
-        .autoLoginFromSavedCredentials(`IST_${String(clock.hour).padStart(2, '0')}:${String(clock.minute).padStart(2, '0')}`)
+        .autoLoginFromSavedCredentials(triggerLabel)
         .then((ok) => {
-          if (ok) broadcastState();
+          if (ok) {
+            autoLoginPendingForDate = null;
+            broadcastState();
+            void backfillTodayIndexCandles();
+          }
         })
         .catch(async (err) => {
           await executionLogger.error(
             'AUTO_LOGIN',
-            `Main Zebu MYNT auto-login (${slotKey}) failed: ${err instanceof Error ? err.message : String(err)}`
+            `Main Zebu MYNT auto-login (${slotKey}) failed: ${err instanceof Error ? err.message : String(err)} — will retry in 5 minutes.`
           );
         });
     }
+  }
+
+  // 2. Auto-refresh live margin (/Limits) & push fresh state to dashboard every 5 min (08:50–15:25 IST)
+  //    so post-BOD margin settlements, funds, and late-arriving broker data update on their own.
+  const isMarginSyncWindow =
+    zebuClient.isAuthenticated() &&
+    clock.minute % 5 === 0 &&
+    clock.second >= 10 &&
+    ((clock.hour === 8 && clock.minute >= 50) ||
+      (clock.hour >= 9 && clock.hour < 15) ||
+      (clock.hour === 15 && clock.minute <= 25));
+
+  if (isMarginSyncWindow && lastMarginRefreshSlotKey !== slotKey) {
+    lastMarginRefreshSlotKey = slotKey;
+    void brokerSessionService
+      .testSession()
+      .then(() => {
+        broadcastState();
+      })
+      .catch(() => {
+        // Non-fatal; will retry on next 5-min slot
+      });
   }
 }, 1000);
 
