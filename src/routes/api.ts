@@ -60,7 +60,7 @@ const perStrategyConfigSchema = z.object({
   enabled: z.boolean().optional(),
   allocationMode: z.enum(['FIXED_LOTS', 'FIXED_PREMIUM']).optional(),
   fixedLots: z.number().int().min(1).max(500).optional(),
-  capitalPercent: z.number().min(0.1).max(100).optional(),
+  capitalPercent: z.number().min(0.01).max(100).optional(),
   strikeCount: z
     .number()
     .int()
@@ -73,7 +73,7 @@ const perStrategyConfigSchema = z.object({
 const updateSettingsSchema = z.object({
   allocationMode: z.enum(['FIXED_LOTS', 'FIXED_PREMIUM']).optional(),
   fixedLots: z.number().int().min(1).max(500).optional(),
-  capitalPercent: z.number().min(0.1).max(100).optional(),
+  capitalPercent: z.number().min(0.01).max(100).optional(),
   multiStrikeEnabled: z.boolean().optional(),
   strikeCount: z
     .number()
