@@ -308,10 +308,10 @@ setInterval(() => {
     },
   });
 
-  // Main SENSEX Squeeze Zebu MYNT account automatic QuickAuth login at 00:25 IST & 08:50 IST (Mon-Fri)
-  const is0025Slot = clock.hour === 0 && clock.minute === 25;
+  // Main SENSEX Squeeze Zebu MYNT account automatic QuickAuth login at 00:40 IST & 08:50 IST
+  const is0040Slot = clock.hour === 0 && clock.minute === 40;
   const is0850Slot = clock.hour === 8 && clock.minute === 50;
-  if (is0025Slot || is0850Slot) {
+  if (is0040Slot || is0850Slot) {
     const slotKey = `${clock.tradingDate}:${String(clock.hour).padStart(2, '0')}:${String(clock.minute).padStart(2, '0')}`;
     if (lastAutoLoginSlotKey !== slotKey) {
       lastAutoLoginSlotKey = slotKey;
