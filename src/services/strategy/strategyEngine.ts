@@ -34,7 +34,7 @@ export class StrategyEngine {
   private niftyStrategy: NiftyIntradayStrategy;
   private clockTimer: NodeJS.Timeout | null = null;
   private processingSignals = new Set<ManagedStrategyId>();
-  private isExitingPositions = false;
+  private exitingStrategies = new Set<string>();
   private onStateChanged?: () => void;
 
   // Sub-millisecond in-memory hot-path caches (zero DB roundtrips per tick!)
@@ -749,11 +749,11 @@ export class StrategyEngine {
         );
 
         const targetUnderlying = underlyingSymbol.trim().toUpperCase();
+        const strictSymbolRe = new RegExp(`^${targetUnderlying}\\d`, 'i');
         const exactMatches = searchResults.filter((r) => {
           const matchesUnderlying = r.displayName
             ? r.displayName.trim().toUpperCase().startsWith(`${targetUnderlying} `)
-            : r.tradingSymbol.toUpperCase().startsWith(targetUnderlying) &&
-              !/^SENSEX50/i.test(r.tradingSymbol);
+            : strictSymbolRe.test(r.tradingSymbol);
           return (
             matchesUnderlying &&
             r.optionType === optionType &&
@@ -865,11 +865,21 @@ export class StrategyEngine {
     instruction: StrategyExitInstruction,
     strategyId?: ManagedStrategyId
   ): Promise<void> {
-    if (this.isExitingPositions) return;
-    this.isExitingPositions = true;
+    // If no specific strategyId is given (e.g. 15:15 TIME exit), run all 3 strategies in parallel independently!
+    if (!strategyId) {
+      await Promise.all(
+        (['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const).map((sid) =>
+          this.executeAtomicStrategyExit(instruction, sid)
+        )
+      );
+      return;
+    }
+
+    if (this.exitingStrategies.has(strategyId)) return;
+    this.exitingStrategies.add(strategyId);
     try {
       const openPositions = await prisma.position.findMany({
-        where: strategyId ? { status: 'OPEN', strategyId } : { status: 'OPEN' },
+        where: { status: 'OPEN', strategyId },
       });
       if (openPositions.length === 0) return;
 
@@ -884,63 +894,58 @@ export class StrategyEngine {
         });
       }
 
-      if (strategyId) {
-        this.getStrategy(strategyId).markDayCompleted?.(`Day completed via ${instruction.reason}`);
-      } else {
-        this.strategy.markDayCompleted?.(`Day completed via ${instruction.reason}`);
-        this.expiryStrategy.markDayCompleted(`Day completed via ${instruction.reason}`);
-        this.niftyStrategy.markDayCompleted(`Day completed via ${instruction.reason}`);
-      }
+      this.getStrategy(strategyId).markDayCompleted?.(`Day completed via ${instruction.reason}`);
       await this.refreshOpenPositionsCache();
       this.onStateChanged?.();
     } catch (err) {
       await executionLogger.error(
         'STRATEGY_EXIT',
-        `Strategy exit (${instruction.reason}) error: ${err instanceof Error ? err.message : String(err)}`
+        `[${strategyId}] Strategy exit (${instruction.reason}) error: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
-      this.isExitingPositions = false;
+      this.exitingStrategies.delete(strategyId);
     }
   }
 
   /**
    * Atomic single-position exit (e.g., Target or Backup SL reached on an individual leg).
+   * Scoped strictly to THAT position's strategyId so other strategies/accounts are NEVER blocked!
    */
   async executeAtomicPositionExit(
     positionId: string,
     instruction: StrategyExitInstruction
   ): Promise<void> {
-    if (this.isExitingPositions) return;
-    this.isExitingPositions = true;
+    const pos = await prisma.position.findUnique({ where: { id: positionId } });
+    if (!pos) return;
+    const stratKey = pos.strategyId || 'SENSEX_SQUEEZE';
+    if (this.exitingStrategies.has(stratKey)) return;
+    this.exitingStrategies.add(stratKey);
     try {
-      const pos = await prisma.position.findUnique({ where: { id: positionId } });
       await this.exitPositionWithRetry({
-        strategyId: pos?.strategyId ?? 'SENSEX_SQUEEZE',
+        strategyId: stratKey,
         positionId,
-        tradingSymbol: pos?.tradingSymbol ?? positionId,
+        tradingSymbol: pos.tradingSymbol,
         purpose: 'STRATEGY_EXIT',
         reason: instruction.label,
       });
 
-      if (pos) {
-        const remainingForStrat = await prisma.position.count({
-          where: { status: 'OPEN', strategyId: pos.strategyId },
-        });
-        if (remainingForStrat === 0) {
-          this.getStrategy(pos.strategyId).markDayCompleted?.(
-            `Day completed via ${instruction.reason}`
-          );
-        }
+      const remainingForStrat = await prisma.position.count({
+        where: { status: 'OPEN', strategyId: stratKey },
+      });
+      if (remainingForStrat === 0) {
+        this.getStrategy(stratKey).markDayCompleted?.(
+          `Day completed via ${instruction.reason}`
+        );
       }
       await this.refreshOpenPositionsCache();
       this.onStateChanged?.();
     } catch (err) {
       await executionLogger.error(
         'TARGET_EXIT',
-        `Target exit error: ${err instanceof Error ? err.message : String(err)}`
+        `[${stratKey}] Position exit error: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
-      this.isExitingPositions = false;
+      this.exitingStrategies.delete(stratKey);
     }
   }
 
@@ -1046,7 +1051,7 @@ export class StrategyEngine {
       state.pendingIslExit &&
       state.pendingIslExit.executeAtBucket !== undefined &&
       currentBucket >= state.pendingIslExit.executeAtBucket &&
-      !this.isExitingPositions
+      !this.exitingStrategies.has('SENSEX_SQUEEZE')
     ) {
       const syntheticTick: MarketTick = {
         exchange: 'BSE',
@@ -1060,8 +1065,8 @@ export class StrategyEngine {
       }
     }
 
-    // Mandatory 15:15:00 IST Final Time Exit
-    if (!this.strategy.shouldTimeExit(clock) || this.isExitingPositions) {
+    // Mandatory 15:15:00 IST Final Time Exit (runs independently in parallel per strategy/account)
+    if (!this.strategy.shouldTimeExit(clock)) {
       return;
     }
 

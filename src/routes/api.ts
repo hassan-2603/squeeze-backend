@@ -181,6 +181,25 @@ export function createApiRouter(deps: ApiDependencies): Router {
       }
     }
 
+    // Also block SENSEX_EXPIRY and NIFTY_INTRADAY from sharing the same Zebu account when both are enabled
+    const otherSid: DedicatedStrategyId =
+      sid === 'SENSEX_EXPIRY' ? 'NIFTY_INTRADAY' : 'SENSEX_EXPIRY';
+    const currentCfg = await strategyEngine.getOrCreateConfig();
+    const otherEnabled = extractStrategyConfigs(currentCfg)[otherSid].enabled;
+    if (otherEnabled && dedicatedAuths?.[otherSid]) {
+      const otherActive = await dedicatedAuths[otherSid].getActiveSession();
+      if (
+        otherActive &&
+        otherActive.bundle.uid.trim().toUpperCase() === active.bundle.uid.trim().toUpperCase()
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          error: `${label} cannot use the same Zebu account (${active.bundle.uid}) as ${STRATEGY_META[otherSid].shortName}. Connect 3 separate Zebu MYNT accounts for 3 independent strategies.`,
+        };
+      }
+    }
+
     return { ok: true };
   };
 

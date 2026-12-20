@@ -8,6 +8,7 @@ import {
 } from '../../utils/crypto.js';
 import { d } from '../../utils/decimal.js';
 import { ZebuMyntClient } from './zebuClient.js';
+import { GlobalOrderRateLimiter } from '../execution/rateLimiter.js';
 import { ZebuSessionBundle } from './types.js';
 import { executionLogger } from '../logging/executionLogger.js';
 import { extractStrategyConfigs } from '../strategy/strategyConfigHelper.js';
@@ -43,7 +44,9 @@ export class StrategyBrokerAuthService {
 
   constructor(public readonly strategyId: DedicatedStrategyId, client?: ZebuMyntClient) {
     this.brokerName = DEDICATED_BROKER_NAMES[strategyId];
-    this.client = client ?? new ZebuMyntClient();
+    // Each dedicated Zebu account gets its OWN strict <10 orders/sec FIFO rate limiter
+    // so orders on one account NEVER queue behind or delay another strategy's account.
+    this.client = client ?? new ZebuMyntClient({ rateLimiter: new GlobalOrderRateLimiter() });
   }
 
   getClient(): ZebuMyntClient {
