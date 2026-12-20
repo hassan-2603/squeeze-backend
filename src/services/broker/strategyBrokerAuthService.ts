@@ -238,6 +238,42 @@ export class StrategyBrokerAuthService {
   }
 
   /**
+   * Automatically logs in THIS strategy's dedicated Zebu MYNT account using
+   * Fernet-encrypted credentials (including Base32 TOTP secret) already stored in PostgreSQL.
+   * Strictly isolated to `this.brokerName` — never touches any other account.
+   */
+  async autoLoginFromSavedCredentials(triggerLabel = 'SCHEDULED'): Promise<boolean> {
+    const account = await this.getLatestAccount();
+    if (
+      !account ||
+      !account.encryptedPassword ||
+      !account.encryptedApiSecret ||
+      !account.encryptedTotpSecret
+    ) {
+      return false;
+    }
+
+    const password = decryptSecret(account.encryptedPassword);
+    const apiSecret = decryptSecret(account.encryptedApiSecret);
+    const totpSecret = decryptSecret(account.encryptedTotpSecret);
+
+    await this.connect({
+      user_id: account.clientId,
+      password,
+      totp_secret: totpSecret,
+      vendor_code: account.vendorCode,
+      api_secret: apiSecret,
+      imei: account.imei || 'abc1234',
+    });
+
+    await executionLogger.info(
+      'AUTO_LOGIN',
+      `[${this.strategyId}] Dedicated Zebu MYNT account (${maskSecret(account.clientId)}) auto-logged in (${triggerLabel}).`
+    );
+    return true;
+  }
+
+  /**
    * Refreshes live available margin from THIS strategy's dedicated Zebu account via /Limits.
    */
   async testAndRefreshMargin(): Promise<DedicatedBrokerStatusDto> {

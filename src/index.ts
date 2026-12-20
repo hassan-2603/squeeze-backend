@@ -296,9 +296,13 @@ executionLogger.subscribe((entry) => {
   realtimeWsHub.broadcast({ type: 'LOG', payload: entry });
 });
 
-// Broadcast authoritative IST server clock every 1 second + Main-Account Auto-Login & Data Refresh Scheduler
-let lastAutoLoginSlotKey = '';
-let autoLoginPendingForDate: string | null = null;
+// Broadcast authoritative IST server clock every 1 second + Multi-Account Auto-Login & Data Refresh Scheduler
+const lastAutoLoginSlotKeys: Record<string, string> = {};
+const autoLoginPendingForDate: Record<string, string | null> = {
+  MAIN: null,
+  SENSEX_EXPIRY: null,
+  NIFTY_INTRADAY: null,
+};
 let lastMarginRefreshSlotKey = '';
 
 setInterval(() => {
@@ -315,49 +319,80 @@ setInterval(() => {
   const mm = String(clock.minute).padStart(2, '0');
   const slotKey = `${clock.tradingDate}:${hh}:${mm}`;
 
-  // 1. Main SENSEX Squeeze Zebu MYNT account automatic QuickAuth login at 08:45 AM IST sharp.
-  //    If 08:45 fails, automatically retry every 5 minutes (08:50, 08:55, 09:00, ...) until connected.
   const isPrimary0845Slot = clock.hour === 8 && clock.minute === 45;
-  const isFiveMinRetrySlot =
-    autoLoginPendingForDate === clock.tradingDate &&
+  const isFiveMinWindow =
     clock.minute % 5 === 0 &&
     (clock.hour > 8 || (clock.hour === 8 && clock.minute >= 50)) &&
     clock.hour < 16;
 
-  if ((isPrimary0845Slot || isFiveMinRetrySlot) && lastAutoLoginSlotKey !== slotKey) {
-    lastAutoLoginSlotKey = slotKey;
+  // 1. Automatic QuickAuth login at 08:45 AM IST sharp for each account that has saved encrypted credentials.
+  //    Each account tracks its own retry state independently so one account failing NEVER affects another.
+  const autoLoginTargets: Array<{
+    key: 'MAIN' | 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY';
+    label: string;
+    isAuthenticated: () => boolean;
+    runAutoLogin: (triggerLabel: string) => Promise<boolean>;
+    onSuccess?: () => void;
+  }> = [
+    {
+      key: 'MAIN',
+      label: 'Main Zebu MYNT (SENSEX_SQUEEZE)',
+      isAuthenticated: () => zebuClient.isAuthenticated(),
+      runAutoLogin: (t) => brokerSessionService.autoLoginFromSavedCredentials(t),
+      onSuccess: () => {
+        void backfillTodayIndexCandles();
+      },
+    },
+    {
+      key: 'SENSEX_EXPIRY',
+      label: 'Dedicated Zebu MYNT (SENSEX_EXPIRY)',
+      isAuthenticated: () => expiryBrokerAuth.getClient().isAuthenticated(),
+      runAutoLogin: (t) => expiryBrokerAuth.autoLoginFromSavedCredentials(t),
+    },
+    {
+      key: 'NIFTY_INTRADAY',
+      label: 'Dedicated Zebu MYNT (NIFTY_INTRADAY)',
+      isAuthenticated: () => niftyBrokerAuth.getClient().isAuthenticated(),
+      runAutoLogin: (t) => niftyBrokerAuth.autoLoginFromSavedCredentials(t),
+    },
+  ];
 
-    if (isPrimary0845Slot) {
-      autoLoginPendingForDate = clock.tradingDate;
-    }
+  for (const target of autoLoginTargets) {
+    const isRetrySlot = isFiveMinWindow && autoLoginPendingForDate[target.key] === clock.tradingDate;
+    if ((isPrimary0845Slot || isRetrySlot) && lastAutoLoginSlotKeys[target.key] !== slotKey) {
+      lastAutoLoginSlotKeys[target.key] = slotKey;
 
-    if (isFiveMinRetrySlot && zebuClient.isAuthenticated()) {
-      // Already connected (e.g., user connected manually) — stop retrying
-      autoLoginPendingForDate = null;
-    } else {
-      const triggerLabel = isPrimary0845Slot ? 'IST_08:45' : `IST_RETRY_${hh}:${mm}`;
-      void brokerSessionService
-        .autoLoginFromSavedCredentials(triggerLabel)
-        .then((ok) => {
-          if (ok) {
-            autoLoginPendingForDate = null;
-            broadcastState();
-            void backfillTodayIndexCandles();
-          }
-        })
-        .catch(async (err) => {
-          await executionLogger.error(
-            'AUTO_LOGIN',
-            `Main Zebu MYNT auto-login (${slotKey}) failed: ${err instanceof Error ? err.message : String(err)} — will retry in 5 minutes.`
-          );
-        });
+      if (isPrimary0845Slot) {
+        autoLoginPendingForDate[target.key] = clock.tradingDate;
+      }
+
+      if (isRetrySlot && target.isAuthenticated()) {
+        autoLoginPendingForDate[target.key] = null;
+      } else {
+        const triggerLabel = isPrimary0845Slot ? 'IST_08:45' : `IST_RETRY_${hh}:${mm}`;
+        void target
+          .runAutoLogin(triggerLabel)
+          .then((attemptedAndOk) => {
+            // Clear pending flag if login succeeded OR if this account has no saved encrypted credentials
+            autoLoginPendingForDate[target.key] = null;
+            if (attemptedAndOk) {
+              broadcastState();
+              target.onSuccess?.();
+            }
+          })
+          .catch(async (err) => {
+            await executionLogger.error(
+              'AUTO_LOGIN',
+              `${target.label} auto-login (${slotKey}) failed: ${err instanceof Error ? err.message : String(err)} — will retry in 5 minutes.`
+            );
+          });
+      }
     }
   }
 
   // 2. Auto-refresh live margin (/Limits) & push fresh state to dashboard every 5 min (08:50–15:25 IST)
-  //    so post-BOD margin settlements, funds, and late-arriving broker data update on their own.
+  //    for all authenticated accounts independently so late-arriving BOD margin/funds update on their own.
   const isMarginSyncWindow =
-    zebuClient.isAuthenticated() &&
     clock.minute % 5 === 0 &&
     clock.second >= 10 &&
     ((clock.hour === 8 && clock.minute >= 50) ||
@@ -366,14 +401,21 @@ setInterval(() => {
 
   if (isMarginSyncWindow && lastMarginRefreshSlotKey !== slotKey) {
     lastMarginRefreshSlotKey = slotKey;
-    void brokerSessionService
-      .testSession()
-      .then(() => {
+    const refreshTasks: Promise<unknown>[] = [];
+    if (zebuClient.isAuthenticated()) {
+      refreshTasks.push(brokerSessionService.testSession().catch(() => null));
+    }
+    if (expiryBrokerAuth.getClient().isAuthenticated()) {
+      refreshTasks.push(expiryBrokerAuth.testAndRefreshMargin().catch(() => null));
+    }
+    if (niftyBrokerAuth.getClient().isAuthenticated()) {
+      refreshTasks.push(niftyBrokerAuth.testAndRefreshMargin().catch(() => null));
+    }
+    if (refreshTasks.length > 0) {
+      void Promise.all(refreshTasks).then(() => {
         broadcastState();
-      })
-      .catch(() => {
-        // Non-fatal; will retry on next 5-min slot
       });
+    }
   }
 }, 1000);
 
