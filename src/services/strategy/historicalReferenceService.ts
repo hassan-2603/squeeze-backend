@@ -12,8 +12,9 @@ export interface HistoricalSqueezeTrade {
   spot: number;
   in: number;
   out: number;
-  why: 'ISL' | 'TGT' | 'time' | 'SL';
+  why: 'ISL' | 'TGT' | 'time' | 'SL' | 'BE';
   pnl: number;
+  lot?: number;
   maxUp: number;
   maxUpHm: string;
   maxDn: number;
@@ -107,6 +108,105 @@ export function loadHistoricalSqueezeFixture(customPath?: string): HistoricalSqu
   return fixture;
 }
 
+interface RawUniqueTrade {
+  s: string;
+  ix: string;
+  d: string;
+  x?: string;
+  t: 'CE' | 'PE';
+  K: number;
+  E: string;
+  in: number;
+  out: number;
+  why: 'SL' | 'BE' | 'TGT' | 'time' | 'ISL';
+  eh: string;
+  xh: string;
+  lot: number;
+  pnl: number;
+  spot: number;
+  sigHm?: string;
+  beHm?: string | null;
+  slPx: number;
+  maxUp?: number;
+  maxUpHm?: string;
+  maxDn?: number;
+  maxDnHm?: string;
+  boxLo?: number;
+  boxHi?: number;
+}
+
+interface UniqueSystemLedgerFile {
+  generated?: string;
+  params: Record<string, Record<string, unknown>>;
+  ledgers: Record<string, RawUniqueTrade[]>;
+}
+
+let cachedUniqueLedgers: UniqueSystemLedgerFile | null = null;
+
+function resolveUniqueJsonPath(): string | null {
+  const candidates = [
+    path.resolve(process.cwd(), 'data', 'unique_system_ledgers.json'),
+    path.resolve(process.cwd(), 'backend', 'data', 'unique_system_ledgers.json'),
+    path.resolve(process.cwd(), '..', 'backend', 'data', 'unique_system_ledgers.json'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+/**
+ * Loads read-only historical trade ledgers for SENSEX_EXPIRY (127 trades) and NIFTY_INTRADAY (444 trades)
+ * extracted from Strategy_Report (1).html → Unique System → Ledger (Every Trade).
+ */
+export function loadUniqueSystemLedger(
+  strategyId: 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY'
+): { params: Record<string, unknown>; trades: HistoricalSqueezeTrade[] } | null {
+  if (!cachedUniqueLedgers) {
+    const jsonPath = resolveUniqueJsonPath();
+    if (!jsonPath) return null;
+    cachedUniqueLedgers = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as UniqueSystemLedgerFile;
+  }
+
+  const rawTrades = cachedUniqueLedgers.ledgers?.[strategyId];
+  if (!rawTrades) return null;
+
+  const trades: HistoricalSqueezeTrade[] = rawTrades.map((r) => ({
+    index: r.ix,
+    expiry: r.E,
+    date: r.d,
+    t: r.t,
+    K: r.K,
+    entryHm: r.eh,
+    spot: r.spot,
+    in: r.in,
+    out: r.out,
+    why: r.why,
+    pnl: r.pnl,
+    lot: r.lot,
+    maxUp: r.maxUp ?? 0,
+    maxUpHm: r.maxUpHm ?? '',
+    maxDn: r.maxDn ?? 0,
+    maxDnHm: r.maxDnHm ?? '',
+    sigHm: r.sigHm ?? r.eh,
+    exitHm: r.xh,
+    beHm: r.beHm ?? null,
+    slPx: r.slPx,
+    prem: Number((r.in * (r.lot || 1)).toFixed(2)),
+    risk: 0,
+    R: 0,
+    lvl: 0,
+    boxLo: r.boxLo ?? 0,
+    boxHi: r.boxHi ?? 0,
+    boxFrom: '',
+  }));
+
+  return {
+    params: cachedUniqueLedgers.params?.[strategyId] ?? {},
+    trades,
+  };
+}
+
 export function computeHistoricalPerformanceSummary(trades: HistoricalSqueezeTrade[]) {
   const totalTrades = trades.length;
   const winningTrades = trades.filter((t) => t.pnl > 0);
@@ -118,7 +218,7 @@ export function computeHistoricalPerformanceSummary(trades: HistoricalSqueezeTra
   let peak = 0;
   let equity = 0;
   let maxDrawdown = 0;
-  const exitReasons: Record<string, number> = { ISL: 0, time: 0, TGT: 0, SL: 0 };
+  const exitReasons: Record<string, number> = { ISL: 0, time: 0, TGT: 0, SL: 0, BE: 0 };
   const directionCounts = { CE: 0, PE: 0 };
 
   for (const t of trades) {

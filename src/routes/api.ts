@@ -24,6 +24,7 @@ import {
 import {
   computeHistoricalPerformanceSummary,
   loadHistoricalSqueezeFixture,
+  loadUniqueSystemLedger,
 } from '../services/strategy/historicalReferenceService.js';
 import { calendarService } from '../services/calendar/calendarService.js';
 import { executionLogger } from '../services/logging/executionLogger.js';
@@ -492,10 +493,25 @@ export function createApiRouter(deps: ApiDependencies): Router {
   });
 
   // 2. STRATEGY SPECIFICATION (Read-only)
-  router.get('/strategy', (_req: Request, res: Response) => {
-    const strategy = strategyEngine.getStrategy();
+  router.get('/strategy', (req: Request, res: Response) => {
+    const rawId = String(req.query.strategyId ?? 'SENSEX_SQUEEZE').toUpperCase();
+    const strategyId: ManagedStrategyId =
+      rawId === 'SENSEX_EXPIRY' || rawId === 'NIFTY_INTRADAY'
+        ? (rawId as ManagedStrategyId)
+        : 'SENSEX_SQUEEZE';
+
+    const strategy = strategyEngine.getStrategy(strategyId);
     const state = strategy.getState();
     res.json({
+      strategyId,
+      availableStrategies: (['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const).map(
+        (id) => ({
+          id,
+          shortName: STRATEGY_META[id].shortName,
+          name: STRATEGY_META[id].name,
+          subtitle: STRATEGY_META[id].subtitle,
+        })
+      ),
       specification: strategy.getSpecification(),
       runtimeState: {
         status: state.status,
@@ -525,12 +541,39 @@ export function createApiRouter(deps: ApiDependencies): Router {
     });
   });
 
-  // Read-only Historical Reference Ledger (196 trades from PnL_Dashboard_Nov2026.html)
-  router.get('/strategy/historical-ledger', (_req: Request, res: Response) => {
+  // Read-only Historical Reference Ledgers for all 3 strategies:
+  // - SENSEX_SQUEEZE: 196 trades from PnL_Dashboard_Nov2026.html
+  // - SENSEX_EXPIRY: 127 trades from Strategy_Report (1).html (Unique System -> SX)
+  // - NIFTY_INTRADAY: 444 trades from Strategy_Report (1).html (Unique System -> NF)
+  router.get('/strategy/historical-ledger', (req: Request, res: Response) => {
+    const rawId = String(req.query.strategyId ?? 'SENSEX_SQUEEZE').toUpperCase();
+    const strategyId: ManagedStrategyId =
+      rawId === 'SENSEX_EXPIRY' || rawId === 'NIFTY_INTRADAY'
+        ? (rawId as ManagedStrategyId)
+        : 'SENSEX_SQUEEZE';
+
+    if (strategyId === 'SENSEX_EXPIRY' || strategyId === 'NIFTY_INTRADAY') {
+      const uniqueLedger = loadUniqueSystemLedger(strategyId);
+      if (!uniqueLedger) {
+        res.json({ available: false, strategyId, summary: null, trades: [], skipped: [] });
+        return;
+      }
+      res.json({
+        available: true,
+        strategyId,
+        params: uniqueLedger.params,
+        summary: computeHistoricalPerformanceSummary(uniqueLedger.trades),
+        trades: uniqueLedger.trades,
+        skipped: [],
+      });
+      return;
+    }
+
     const fixture = loadHistoricalSqueezeFixture();
     if (!fixture) {
       res.json({
         available: false,
+        strategyId,
         summary: null,
         trades: [],
         skipped: [],
@@ -539,6 +582,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
     res.json({
       available: true,
+      strategyId,
       params: fixture.params,
       summary: computeHistoricalPerformanceSummary(fixture.trades),
       trades: fixture.trades,
