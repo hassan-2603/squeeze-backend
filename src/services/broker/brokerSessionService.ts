@@ -108,6 +108,30 @@ export class BrokerSessionService {
   }
 
   /**
+   * Automatically logs in the main website Zebu MYNT account (`brokerName = 'Zebu MYNT'`)
+   * using Fernet-encrypted credentials (including Base32 TOTP secret) already stored in PostgreSQL.
+   * Never logs or hardcodes any secrets.
+   */
+  async autoLoginFromSavedCredentials(triggerLabel = 'SCHEDULED'): Promise<boolean> {
+    const account = await this.getLatestAccount();
+    if (
+      !account ||
+      !account.encryptedPassword ||
+      !account.encryptedApiSecret ||
+      !account.encryptedTotpSecret
+    ) {
+      return false;
+    }
+
+    await this.connect({ clientId: account.clientId });
+    await executionLogger.info(
+      'AUTO_LOGIN',
+      `Main Zebu MYNT account (${maskSecret(account.clientId)}) auto-logged in (${triggerLabel}).`
+    );
+    return true;
+  }
+
+  /**
    * Saves/updates Fernet-encrypted credentials in broker_accounts without logging secrets.
    */
   async saveCredentials(params: {
