@@ -123,24 +123,13 @@ export class ReconciliationService {
       externalUnmatchedPositions: 0,
     };
 
-    // Dedicated strategy reconcilers MUST verify their own active session (never fall back to main)
-    if (this.ensureActiveSession) {
-      const ok = await this.ensureActiveSession();
-      if (!ok) return emptySummary;
-    }
-
-    // CRITICAL: Never race against an active multi-slice entry OR active exit!
+    // CRITICAL: Acquire synchronous re-entrancy lock BEFORE any `await` so concurrent
+    // NorenWSTP order-update bursts can NEVER run two reconciliations at the same time!
     if (
       this.isRunning ||
       this.executionEngine.isEntryInProgress() ||
       this.executionEngine.isExitInProgress()
     ) {
-      return emptySummary;
-    }
-
-    const strategyWhere = this.scopedStrategyId ? { strategyId: this.scopedStrategyId } : {};
-    const closingCount = await prisma.position.count({ where: { ...strategyWhere, status: 'CLOSING' } });
-    if (closingCount > 0) {
       return emptySummary;
     }
 
@@ -154,6 +143,17 @@ export class ReconciliationService {
     };
 
     try {
+      // Dedicated strategy reconcilers MUST verify their own active session (never fall back to main)
+      if (this.ensureActiveSession) {
+        const ok = await this.ensureActiveSession();
+        if (!ok) return emptySummary;
+      }
+
+      const strategyWhere = this.scopedStrategyId ? { strategyId: this.scopedStrategyId } : {};
+      const closingCount = await prisma.position.count({ where: { ...strategyWhere, status: 'CLOSING' } });
+      if (closingCount > 0) {
+        return emptySummary;
+      }
       const [orderBook, tradeBook, positionBook] = await Promise.all([
         this.broker.getOrderBook(),
         this.broker.getTradeBook(),

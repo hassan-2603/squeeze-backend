@@ -303,9 +303,14 @@ zebuWsClient.on('status', (st: { connected: boolean; authenticated: boolean }) =
   }
 });
 
-// Instant order-fill & SL-trigger reaction from NorenWSTP order stream ("t": "om")
+// Instant order-fill & SL-trigger reaction from NorenWSTP order stream ("t": "om") — debounced 1s to coalesce bursts
+let orderUpdateReconcileTimer: NodeJS.Timeout | null = null;
 zebuWsClient.on('order_update', () => {
-  void reconciliationService.reconcileNow();
+  if (orderUpdateReconcileTimer) return;
+  orderUpdateReconcileTimer = setTimeout(() => {
+    orderUpdateReconcileTimer = null;
+    void reconciliationService.reconcileNow();
+  }, 1_000);
 });
 
 // Stream live execution logs to frontend
