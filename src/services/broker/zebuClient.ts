@@ -21,7 +21,7 @@ import {
 
 export const DEFAULT_FREEZE_QTY: Record<string, number> = {
   BFO: 1000,
-  NFO: 1800,
+  NFO: 1755,
   MCX: 100,
 };
 
@@ -310,10 +310,11 @@ export class ZebuMyntClient implements IBrokerClient {
     );
 
     const parsedFreeze = Number(raw.frzqty ?? 0);
+    const exchangeCap = DEFAULT_FREEZE_QTY[exchange] ?? 1000;
     const freezeQty =
       Number.isFinite(parsedFreeze) && parsedFreeze > 0
-        ? Math.floor(parsedFreeze)
-        : DEFAULT_FREEZE_QTY[exchange] ?? 1000;
+        ? Math.min(Math.floor(parsedFreeze), exchangeCap)
+        : exchangeCap;
 
     return {
       exchange: String(raw.exch ?? exchange),
