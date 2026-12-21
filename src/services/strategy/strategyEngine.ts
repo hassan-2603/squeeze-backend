@@ -508,7 +508,19 @@ export class StrategyEngine {
           targetPrice: pos.targetPrice ? d(pos.targetPrice) : null,
         });
         if (tgtExit) {
-          await this.executeAtomicPositionExit(pos.id, tgtExit);
+          if (pos.strikeRole === 'ATM') {
+            // ATM rule: if ATM hits Target (+100% Squeeze / +200% NIFTY) first, immediately exit ATM + all remaining open sibling strikes in THIS strategy ONLY
+            await this.executeAtomicStrategyExit(
+              {
+                ...tgtExit,
+                label: `ATM_TARGET_CASCADE [${pos.strategyId}] (${pos.tradingSymbol} ${tgtExit.label})`,
+              },
+              pos.strategyId as ManagedStrategyId
+            );
+          } else {
+            // Non-ATM rule: ONLY this non-ATM strike exits; ATM and all other strikes remain completely unaffected
+            await this.executeAtomicPositionExit(pos.id, tgtExit);
+          }
           continue;
         }
       }
