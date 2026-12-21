@@ -1,6 +1,7 @@
 import { Position, TradingConfig } from '@prisma/client';
 import { prisma } from '../../db/prisma.js';
 import { getIstClock, getIstDateString } from '../../utils/clock.js';
+import { Decimal } from 'decimal.js';
 import { d } from '../../utils/decimal.js';
 import { CandleBar, IBrokerClient, MarketTick } from '../broker/types.js';
 import { ZebuMarketWsClient } from '../broker/zebuWsClient.js';
@@ -41,6 +42,7 @@ export class StrategyEngine {
   private cachedConfig: TradingConfig | null = null;
   private configCachedAtMs = 0;
   private openPositionsByKey = new Map<string, Position[]>();
+  private lastOptionLtpByKey = new Map<string, Decimal>();
   private lastPositionDbFlushMs = new Map<string, number>();
 
   private dedicatedBackends?: Record<
@@ -457,6 +459,7 @@ export class StrategyEngine {
 
     // Option tick: ZERO DB queries on hot path! Check SL, Target & Breakeven in-memory (< 0.1ms)
     const key = `${tick.exchange}|${tick.token}`;
+    this.lastOptionLtpByKey.set(key, tick.ltp);
     const openPositions = this.openPositionsByKey.get(key);
     if (!openPositions || openPositions.length === 0) return;
 
@@ -467,7 +470,7 @@ export class StrategyEngine {
       const avgEntry = d(pos.avgEntryPrice);
       const unrealized = tick.ltp.minus(avgEntry).mul(pos.quantity).toDecimalPlaces(4);
 
-      // 1. Backup Option Stop-Loss check (immediate exit before any DB write)
+      // 1. Backup Option Stop-Loss / Breakeven Exit check (immediate exit before any DB write)
       // Strict rule: SL does NOT apply while any pending BUY quantity for this contract is still unbought
       const hasPendingBuy = posExecEngine.hasPendingBuyForContract(
         pos.exchange,
@@ -475,11 +478,25 @@ export class StrategyEngine {
       );
       const activeSl = d(pos.activeSlPrice);
       if (!hasPendingBuy && activeSl.gt(0) && tick.ltp.lte(activeSl)) {
-        await this.executeAtomicPositionExit(pos.id, {
-          reason: 'SL',
-          label: `OPTION_SL_TRIGGERED [${pos.strategyId}] (LTP ₹${tick.ltp.toFixed(2)} ≤ SL ₹${activeSl.toFixed(2)})`,
-          immediate: true,
-        });
+        const exitKind = pos.breakevenActivated ? 'BREAKEVEN_EXIT' : 'SL';
+        if (pos.strikeRole === 'ATM') {
+          // ATM rule: if ATM hits SL or Breakeven Exit first, immediately exit ATM + all remaining open sibling strikes in THIS strategy ONLY
+          await this.executeAtomicStrategyExit(
+            {
+              reason: 'SL',
+              label: `ATM_${exitKind}_CASCADE [${pos.strategyId}] (${pos.tradingSymbol} LTP ₹${tick.ltp.toFixed(2)} ≤ SL ₹${activeSl.toFixed(2)})`,
+              immediate: true,
+            },
+            pos.strategyId as ManagedStrategyId
+          );
+        } else {
+          // Non-ATM rule: ONLY this non-ATM strike exits; ATM and all other strikes remain completely unaffected
+          await this.executeAtomicPositionExit(pos.id, {
+            reason: 'SL',
+            label: `OPTION_${exitKind}_TRIGGERED [${pos.strategyId}] (${pos.strikeRole} ${pos.tradingSymbol} LTP ₹${tick.ltp.toFixed(2)} ≤ SL ₹${activeSl.toFixed(2)})`,
+            immediate: true,
+          });
+        }
         continue;
       }
 
@@ -531,6 +548,44 @@ export class StrategyEngine {
             newExactSl: ratchet.newSl,
             isBreakeven: ratchet.isBreakeven,
           });
+
+          // ATM rule: if ATM hits Breakeven first, immediately apply Breakeven to all other open sibling strikes in THIS strategy ONLY
+          // (Non-ATM hitting Breakeven first NEVER affects ATM or other strikes.)
+          if (ratchet.isBreakeven && pos.strikeRole === 'ATM') {
+            const openSiblings = await prisma.position.findMany({
+              where: {
+                status: 'OPEN',
+                strategyId: pos.strategyId,
+                id: { not: pos.id },
+                breakevenActivated: false,
+              },
+            });
+            for (const sib of openSiblings) {
+              if (posExecEngine.hasPendingBuyForContract(sib.exchange, sib.tradingSymbol)) continue;
+              const sibEntry = d(sib.avgEntryPrice);
+              const sibLtp =
+                this.lastOptionLtpByKey.get(`${sib.exchange}|${sib.token}`) ?? d(sib.liveLtp);
+              if (sibLtp.gt(sibEntry)) {
+                await posExecEngine.ratchetExchangeSl({
+                  position: sib,
+                  newExactSl: sibEntry,
+                  isBreakeven: true,
+                });
+                await executionLogger.risk(
+                  'ATM_BREAKEVEN_CASCADE',
+                  `[${pos.strategyId}] ATM breakeven cascaded to ${sib.strikeRole} ${sib.tradingSymbol}: SL moved to own entry ₹${sibEntry.toFixed(2)}.`
+                );
+              } else {
+                // Sibling is already at or below its own entry price when ATM hit breakeven -> exit sibling at live price
+                await this.executeAtomicPositionExit(sib.id, {
+                  reason: 'SL',
+                  label: `ATM_BREAKEVEN_CASCADE_LIVE_EXIT [${pos.strategyId}] (${sib.tradingSymbol} LTP ₹${sibLtp.toFixed(2)} ≤ own entry ₹${sibEntry.toFixed(2)})`,
+                  immediate: true,
+                });
+              }
+            }
+          }
+
           await this.refreshOpenPositionsCache();
         }
       }

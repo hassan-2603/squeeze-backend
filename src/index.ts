@@ -78,13 +78,28 @@ const strategyEngine = new StrategyEngine(
   dedicatedBackends
 );
 
+const onAtmBrokerSlCascade = (
+  strategyId: string,
+  exitKind: 'SL_HIT' | 'BREAKEVEN_EXIT',
+  atmSymbol: string
+) => {
+  void strategyEngine.executeAtomicStrategyExit(
+    {
+      reason: 'SL',
+      label: `ATM_EXCHANGE_${exitKind}_CASCADE [${strategyId}] (${atmSymbol} closed on MYNT — exiting remaining sibling strikes at live price)`,
+      immediate: true,
+    },
+    strategyId as 'SENSEX_SQUEEZE' | 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY'
+  );
+};
+
 // Main ReconciliationService strictly scoped to SENSEX_SQUEEZE & main website Zebu account
 const reconciliationService = new ReconciliationService(
   zebuClient,
   zebuWsClient,
   executionEngine,
   (strategyId) => strategyEngine.getStrategy(strategyId),
-  { strategyId: 'SENSEX_SQUEEZE' }
+  { strategyId: 'SENSEX_SQUEEZE', onAtmBrokerSlTriggered: onAtmBrokerSlCascade }
 );
 
 // Dedicated isolated ReconciliationServices for SENSEX_EXPIRY and NIFTY_INTRADAY (never fall back to main!)
@@ -96,6 +111,7 @@ const expiryReconciliationService = new ReconciliationService(
   {
     strategyId: 'SENSEX_EXPIRY',
     ensureActiveSession: async () => Boolean(await expiryBrokerAuth.getActiveSession()),
+    onAtmBrokerSlTriggered: onAtmBrokerSlCascade,
   }
 );
 const niftyReconciliationService = new ReconciliationService(
@@ -106,6 +122,7 @@ const niftyReconciliationService = new ReconciliationService(
   {
     strategyId: 'NIFTY_INTRADAY',
     ensureActiveSession: async () => Boolean(await niftyBrokerAuth.getActiveSession()),
+    onAtmBrokerSlTriggered: onAtmBrokerSlCascade,
   }
 );
 

@@ -35,6 +35,11 @@ export class ReconciliationService {
   private fastTimer: NodeJS.Timeout | null = null;
   private isRunning = false;
   private onReconciled?: () => void;
+  private onAtmBrokerSlTriggered?: (
+    strategyId: string,
+    exitKind: 'SL_HIT' | 'BREAKEVEN_EXIT',
+    atmSymbol: string
+  ) => void | Promise<void>;
 
   private readonly scopedStrategyId?: string;
   private readonly ensureActiveSession?: () => Promise<boolean>;
@@ -47,14 +52,30 @@ export class ReconciliationService {
     options?: {
       strategyId?: string;
       ensureActiveSession?: () => Promise<boolean>;
+      onAtmBrokerSlTriggered?: (
+        strategyId: string,
+        exitKind: 'SL_HIT' | 'BREAKEVEN_EXIT',
+        atmSymbol: string
+      ) => void | Promise<void>;
     }
   ) {
     this.scopedStrategyId = options?.strategyId;
     this.ensureActiveSession = options?.ensureActiveSession;
+    this.onAtmBrokerSlTriggered = options?.onAtmBrokerSlTriggered;
   }
 
   setOnReconciled(cb: () => void): void {
     this.onReconciled = cb;
+  }
+
+  setOnAtmBrokerSlTriggered(
+    cb: (
+      strategyId: string,
+      exitKind: 'SL_HIT' | 'BREAKEVEN_EXIT',
+      atmSymbol: string
+    ) => void | Promise<void>
+  ): void {
+    this.onAtmBrokerSlTriggered = cb;
   }
 
   startLoop(): void {
@@ -373,16 +394,20 @@ export class ReconciliationService {
             exitPrice = brokerPos.daysellavgprc;
           }
 
+          const exitReason = pos.breakevenActivated
+            ? 'EXCHANGE_BREAKEVEN_SL_TRIGGERED'
+            : 'EXCHANGE_SL_LMT_TRIGGERED';
+
           await this.executionEngine.finalizeClosedPosition({
             position: pos,
             exitPrice,
-            exitReason: 'EXCHANGE_SL_LMT_TRIGGERED',
+            exitReason,
           });
           summary.positionsClosedByBrokerSl += 1;
 
           await executionLogger.risk(
             'RECONCILE_CLOSE',
-            `Verified broker-side close for ${pos.tradingSymbol} @ ₹${exitPrice.toFixed(2)} (PositionBook netqty=0).`
+            `Verified broker-side close for ${pos.tradingSymbol} @ ₹${exitPrice.toFixed(2)} (${exitReason}, PositionBook netqty=0).`
           );
 
           const remainingForStrategy = await prisma.position.count({
@@ -390,8 +415,13 @@ export class ReconciliationService {
           });
           if (remainingForStrategy === 0) {
             this.getStrategy(pos.strategyId).markDayCompleted?.(
-              'Day completed via EXCHANGE_SL_LMT_TRIGGERED'
+              `Day completed via ${exitReason}`
             );
+          } else if (pos.strikeRole === 'ATM') {
+            // ATM rule: if ATM closed via exchange SL or Breakeven SL first, immediately exit all remaining open sibling strikes in THIS strategy ONLY.
+            // (Non-ATM closing via exchange SL NEVER affects ATM or other siblings.)
+            const exitKind = pos.breakevenActivated ? 'BREAKEVEN_EXIT' : 'SL_HIT';
+            void this.onAtmBrokerSlTriggered?.(pos.strategyId, exitKind, pos.tradingSymbol);
           }
         }
       }
