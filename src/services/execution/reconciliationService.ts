@@ -1,4 +1,4 @@
-import { OrderPurpose, OrderSide, OrderStatus } from '@prisma/client';
+import { OrderPurpose, OrderSide, OrderStatus, OrderType } from '@prisma/client';
 import { prisma } from '../../db/prisma.js';
 import { d } from '../../utils/decimal.js';
 import { getIstDateString } from '../../utils/clock.js';
@@ -263,6 +263,9 @@ export class ReconciliationService {
 
         const { initialSl, targetPrice, breakevenTrigger } = contractStrategy.computeInitialSl(avgEntry);
         const liveLtp = brokerPos.lp.gt(0) ? brokerPos.lp : avgEntry;
+        const previousQty = position ? position.quantity : 0;
+        const wasJustPromoted = !position;
+        const quantityIncreased = brokerPos.netqty > previousQty;
 
         if (!position) {
           const sessionId =
@@ -370,19 +373,32 @@ export class ReconciliationService {
           continue;
         }
 
-        // Sync existing resting SL-LMT prices if any differ from the current exact 50% SL (0 API calls if already matching)
-        if (!position.breakevenActivated && !this.executionEngine.isExitInProgress()) {
+        // Sync existing resting SL-LMT prices ONLY when a new BUY changed avgEntryPrice (never after breakeven)
+        if (quantityIncreased && !position.breakevenActivated && !this.executionEngine.isExitInProgress()) {
           await this.executionEngine.syncExistingSlPrices(position, initialSl, orderBook);
         }
 
-        // Idempotently place ONLY the uncovered delta of exchange-side SL-LMT orders using live broker OrderBook
+        // Strict one-time SL placement & manual-cancel non-interference rule:
+        // Place MYNT SL-LMT ONCE when all BUYs complete, or top up ONLY if a new BUY increased netqty.
+        // If the user manually cancels SL orders on MYNT (or after breakeven), NEVER re-place them!
         if (this.executionEngine.isExitInProgress()) continue;
-        const deltaCovered = await this.executionEngine.ensureExchangeSlCoverage(
-          position,
-          'M',
-          orderBook
-        );
-        summary.slDeltaQtyCovered += deltaCovered;
+        const priorSlCount = await prisma.orderSlice.count({
+          where: {
+            positionId: position.id,
+            side: OrderSide.SELL,
+            orderType: OrderType.SL_LMT,
+            status: { notIn: [OrderStatus.REJECTED, OrderStatus.FAILED] },
+          },
+        });
+        const shouldPlaceSl = priorSlCount === 0 || wasJustPromoted || quantityIncreased;
+        if (shouldPlaceSl) {
+          const deltaCovered = await this.executionEngine.ensureExchangeSlCoverage(
+            position,
+            'M',
+            orderBook
+          );
+          summary.slDeltaQtyCovered += deltaCovered;
+        }
       }
 
       // 3. Detect open DB positions that were already closed on Zebu MYNT (e.g. SL-LMT triggered)
