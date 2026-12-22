@@ -509,14 +509,19 @@ export class ExecutionEngine {
     if (uncoveredDelta <= 0) return 0;
 
     const tickSize = d(position.tickSize, '0.05');
-    const exactSl = d(position.activeSlPrice);
-    const { triggerPrice, limitPrice } = position.breakevenActivated
-      ? computeBreakevenSlPrices(exactSl, tickSize, this.slOffsetPoints)
-      : computeInitialSlPrices(exactSl, tickSize, this.slOffsetPoints);
+    // Resting exchange SL-LMT orders ALWAYS stay at the initial hard SL (-20% Expiry/NIFTY, -50% Squeeze).
+    // Breakeven (+50% -> avgEntry) is tracked cleanly in-engine without modifying or replacing resting MYNT SL-LMT orders,
+    // so uncovered-delta top-ups never place mismatched Trigger=(avgEntry + ₹5) orders.
+    const exactSl = d(position.initialSlPrice).gt(0)
+      ? d(position.initialSlPrice)
+      : d(position.activeSlPrice);
+    const { triggerPrice, limitPrice } = computeInitialSlPrices(
+      exactSl,
+      tickSize,
+      this.slOffsetPoints
+    );
 
-    const purpose = position.breakevenActivated
-      ? OrderPurpose.BREAKEVEN_SL
-      : OrderPurpose.INITIAL_SL;
+    const purpose = OrderPurpose.INITIAL_SL;
 
     const baseIdempotencyKey = brokerOrderBook
       ? `SL:${position.id}:b${coveredQty}:d${uncoveredDelta}:a${++this.slAttemptCounter}`
@@ -628,6 +633,7 @@ export class ExecutionEngine {
   ): Promise<number> {
     if (this.isExitInProgress()) return 0;
     if (position.status !== 'OPEN' || position.quantity <= 0) return 0;
+    if (position.breakevenActivated) return 0;
 
     const tickSize = d(position.tickSize, '0.05');
     const { triggerPrice, limitPrice } = computeInitialSlPrices(

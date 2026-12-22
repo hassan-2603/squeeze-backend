@@ -986,12 +986,14 @@ export class StrategyEngine {
     const execEngine = this.getExecutionEngineForStrategy(params.strategyId, accountSlot);
     const sid = params.strategyId as ManagedStrategyId;
     const multiBackend = this.multiAccountBackends?.[sid]?.find((b) => b.accountSlot === accountSlot);
-    if (multiBackend?.auth) {
-      const active = await multiBackend.auth.getActiveSession();
-      if (!active) {
-        throw new Error(
-          `Cannot exit ${params.tradingSymbol}: Zebu Account ${accountSlot} for ${params.strategyId} is disconnected.`
-        );
+    if (multiBackend) {
+      if (multiBackend.auth) {
+        const active = await multiBackend.auth.getActiveSession();
+        if (!active) {
+          throw new Error(
+            `Cannot exit ${params.tradingSymbol}: Zebu Account ${accountSlot} for ${params.strategyId} is disconnected.`
+          );
+        }
       }
     } else if (
       accountSlot === 1 &&

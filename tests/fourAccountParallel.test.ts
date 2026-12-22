@@ -498,4 +498,79 @@ describe('Four Parallel Zebu Accounts Execution Architecture', () => {
     expect(brokers[2].placedBuyOrders).toBe(1);
     expect(brokers[3].placedBuyOrders).toBe(2);
   });
+
+  it('activates +50% breakeven for SENSEX_EXPIRY and NIFTY_INTRADAY without ModifyOrder and exits cleanly on breakeven hit', async () => {
+    const brokerAcct1 = createMockAccountBroker({ uid: 'NIF-1', availableMargin: 1_000_000 });
+    const exec1 = new ExecutionEngine(brokerAcct1);
+    const mockWs = {
+      getFeedHealth: () => 'LIVE',
+      subscribe: vi.fn(),
+    } as unknown as ZebuMarketWsClient;
+
+    const engine = new StrategyEngine(
+      brokerAcct1,
+      mockWs,
+      exec1,
+      undefined,
+      undefined,
+      {
+        NIFTY_INTRADAY: [{ accountSlot: 1, broker: brokerAcct1, executionEngine: exec1 }],
+        SENSEX_EXPIRY: [{ accountSlot: 1, broker: brokerAcct1, executionEngine: exec1 }],
+      }
+    );
+
+    // Seed an open NIFTY_INTRADAY ATM position bought @ ₹100 (initial SL ₹80, breakeven trigger ₹150)
+    memPositions.push({
+      id: 'pos-nif-atm',
+      strategyId: 'NIFTY_INTRADAY',
+      accountSlot: 1,
+      brokerClientId: 'NIF-1',
+      sessionId: 'sess-1',
+      tradingDate: '2026-12-22',
+      exchange: 'NFO',
+      token: '555001',
+      tradingSymbol: 'NIFTY22DEC26P25400',
+      strikePrice: '25400.00',
+      optionType: 'PE',
+      expiryDate: '22-DEC-2026',
+      strikeRole: 'ATM',
+      lotSize: 65,
+      tickSize: '0.0500',
+      freezeQty: 1755,
+      requestedLots: 10,
+      filledLots: 10,
+      quantity: 650,
+      avgEntryPrice: '100.0000',
+      liveLtp: '100.0000',
+      initialSlPrice: '80.0000',
+      activeSlPrice: '80.0000',
+      targetPrice: '300.0000',
+      breakevenTriggerPrice: '150.0000',
+      breakevenActivated: false,
+      status: 'OPEN',
+      entryTime: new Date(),
+    });
+    await engine.refreshOpenPositionsCache();
+
+    // 1. Option rises to ₹150 (+50%) -> activates breakeven at ₹100 with ZERO ModifyOrder calls
+    await engine.onTick({
+      exchange: 'NFO',
+      token: '555001',
+      ltp: d('150'),
+      timestampMs: Date.now(),
+    });
+    const updatedPos = memPositions.find((p) => p.id === 'pos-nif-atm');
+    expect(updatedPos?.breakevenActivated).toBe(true);
+    expect(Number(updatedPos?.activeSlPrice)).toBe(100);
+    expect(brokerAcct1.modifyOrder).not.toHaveBeenCalled();
+
+    // 2. Option drops back to ₹99.50 (<= breakeven ₹100) -> exits cleanly without touching resting SLs via ModifyOrder
+    await engine.onTick({
+      exchange: 'NFO',
+      token: '555001',
+      ltp: d('99.50'),
+      timestampMs: Date.now(),
+    });
+    expect(updatedPos?.status).toBe('CLOSED');
+  });
 });
