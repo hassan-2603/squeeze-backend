@@ -263,20 +263,13 @@ describe('ExecutionEngine: Pre-Exit SL Cleanup, Zero Double-Sell, Delta SL Cover
       })
     );
 
-    // Now test Breakeven ratchet (outer 5-pt offset: Limit=200.00, Trigger=205.00)
+    // Breakeven ratchet updates activeSlPrice in-engine WITHOUT calling ModifyOrder on resting MYNT slices
     const modified = await engine.ratchetExchangeSl({
       position: mockPosition as never,
       newExactSl: d('200'),
       isBreakeven: true,
     });
-    expect(modified).toBe(1);
-    expect(broker.modifyOrder).toHaveBeenCalledWith(
-      expect.objectContaining({
-        orderNumber: 'ORD-SL-EXISTING',
-        orderType: 'SL-LMT',
-        price: '200.00',
-        triggerPrice: '205.00',
-      })
-    );
+    expect(modified).toBe(0);
+    expect(broker.modifyOrder).not.toHaveBeenCalled();
   });
 });

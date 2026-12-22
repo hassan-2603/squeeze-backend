@@ -701,79 +701,25 @@ export class ExecutionEngine {
     if (newExactSl.lte(currentSl)) return 0;
 
     const tickSize = d(position.tickSize, '0.05');
-    const { triggerPrice, limitPrice } = computeBreakevenSlPrices(
-      newExactSl,
-      tickSize,
-      this.slOffsetPoints
-    );
+    const exactSlRounded = Decimal.max(tickSize, roundToTick(newExactSl, tickSize));
 
-    const restingSlSlices = await prisma.orderSlice.findMany({
-      where: {
-        positionId: position.id,
-        side: OrderSide.SELL,
-        orderType: OrderType.SL_LMT,
-        brokerOrderId: { not: null },
-        status: { in: [OrderStatus.OPEN, OrderStatus.TRIGGER_PENDING, OrderStatus.SUBMITTED] },
-      },
-    });
-
-    let modifiedCount = 0;
-    for (const slice of restingSlSlices) {
-      if (!slice.brokerOrderId) continue;
-      const remainingQty = Math.max(0, slice.requestedQty - slice.filledQty);
-      if (remainingQty <= 0) continue;
-
-      try {
-        const resp = await this.broker.modifyOrder({
-          orderNumber: slice.brokerOrderId,
-          exchange: position.exchange,
-          tradingSymbol: position.tradingSymbol,
-          quantity: remainingQty,
-          orderType: 'SL-LMT',
-          price: limitPrice.toFixed(2),
-          triggerPrice: triggerPrice.toFixed(2),
-        });
-
-        if (resp.stat === 'Ok') {
-          modifiedCount += 1;
-          await prisma.orderSlice.update({
-            where: { id: slice.id },
-            data: {
-              purpose: isBreakeven ? OrderPurpose.BREAKEVEN_SL : OrderPurpose.TRAILING_SL,
-              triggerPrice: triggerPrice.toFixed(4),
-              limitPrice: limitPrice.toFixed(4),
-            },
-          });
-        } else {
-          await executionLogger.warn(
-            'EXCHANGE_SL',
-            `ModifyOrder rejected for #${slice.brokerOrderId}: ${resp.emsg ?? 'Unknown'}`
-          );
-        }
-      } catch (err) {
-        await executionLogger.error(
-          'EXCHANGE_SL',
-          `ModifyOrder failed for #${slice.brokerOrderId}: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-
+    // Do NOT call ModifyOrder on resting MYNT SL-LMT slices — keep existing exchange SL-LMT orders untouched
+    // as hard catastrophic protection and track breakeven / trailing SL cleanly in-engine (<1ms).
     await prisma.position.update({
       where: { id: position.id },
       data: {
-        activeSlPrice: limitPrice.toFixed(4),
+        activeSlPrice: exactSlRounded.toFixed(4),
         breakevenActivated: position.breakevenActivated || isBreakeven,
       },
     });
 
     await executionLogger.risk(
       'EXCHANGE_SL',
-      `Ratcheted MYNT SL-LMT (${modifiedCount} slice(s)) for ${position.tradingSymbol} -> Limit=₹${limitPrice.toFixed(2)}, Trigger=₹${triggerPrice.toFixed(2)}`
+      `Breakeven SL activated for ${position.tradingSymbol} -> Active SL=₹${exactSlRounded.toFixed(2)} (resting MYNT SL-LMT orders left untouched, zero ModifyOrder calls).`
     );
 
-    this.onOrderUpdated?.();
     this.onPositionUpdated?.();
-    return modifiedCount;
+    return 0;
   }
 
   /**

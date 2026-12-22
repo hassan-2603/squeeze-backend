@@ -551,6 +551,12 @@ export class StrategyEngine {
         });
 
         if (ratchet) {
+          // Immediately mark in-memory before awaiting so rapid ticks can NEVER trigger duplicate breakeven calls
+          if (ratchet.isBreakeven) {
+            pos.breakevenActivated = true;
+          }
+          pos.activeSlPrice = ratchet.newSl.toFixed(4) as unknown as typeof pos.activeSlPrice;
+
           if (pos.strategyId === 'SENSEX_EXPIRY' || pos.strategyId === 'NIFTY_INTRADAY') {
             const active = await this.dedicatedBackends?.[pos.strategyId]?.auth.getActiveSession();
             if (!active) continue;
