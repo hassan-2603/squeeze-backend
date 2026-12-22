@@ -394,9 +394,21 @@ export class ReconciliationService {
             exitPrice = brokerPos.daysellavgprc;
           }
 
-          const exitReason = pos.breakevenActivated
-            ? 'EXCHANGE_BREAKEVEN_SL_TRIGGERED'
-            : 'EXCHANGE_SL_LMT_TRIGGERED';
+          // Distinguish genuine exchange SL-LMT fill vs manual exit from Zebu MYNT / external website
+          const filledSlOrderExists = orderBook.some(
+            (o) =>
+              o.exch === pos.exchange &&
+              o.tsym === pos.tradingSymbol &&
+              o.trantype === 'S' &&
+              o.prctyp.toUpperCase().startsWith('SL') &&
+              o.fillshares > 0
+          );
+
+          const exitReason = !filledSlOrderExists
+            ? 'MANUAL_BROKER_EXIT'
+            : pos.breakevenActivated
+              ? 'EXCHANGE_BREAKEVEN_SL_TRIGGERED'
+              : 'EXCHANGE_SL_LMT_TRIGGERED';
 
           await this.executionEngine.finalizeClosedPosition({
             position: pos,
@@ -417,9 +429,9 @@ export class ReconciliationService {
             this.getStrategy(pos.strategyId).markDayCompleted?.(
               `Day completed via ${exitReason}`
             );
-          } else if (pos.strikeRole === 'ATM') {
-            // ATM rule: if ATM closed via exchange SL or Breakeven SL first, immediately exit all remaining open sibling strikes in THIS strategy ONLY.
-            // (Non-ATM closing via exchange SL NEVER affects ATM or other siblings.)
+          } else if (pos.strikeRole === 'ATM' && filledSlOrderExists) {
+            // ATM rule: cascade ONLY when ATM closed via an actual exchange SL / Breakeven SL fill.
+            // If the user exited ATM manually on MYNT or another website, NEVER interfere with remaining strikes!
             const exitKind = pos.breakevenActivated ? 'BREAKEVEN_EXIT' : 'SL_HIT';
             void this.onAtmBrokerSlTriggered?.(pos.strategyId, exitKind, pos.tradingSymbol);
           }
