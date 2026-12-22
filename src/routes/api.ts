@@ -2,13 +2,18 @@ import { Router, Request, Response } from 'express';
 import { z } from 'zod';
 import { prisma } from '../db/prisma.js';
 import { d } from '../utils/decimal.js';
+import { maskSecret } from '../utils/crypto.js';
 import { getIstClock } from '../utils/clock.js';
 import { ZebuMyntClient } from '../services/broker/zebuClient.js';
 import { ZebuMarketWsClient } from '../services/broker/zebuWsClient.js';
 import { BrokerSessionService } from '../services/broker/brokerSessionService.js';
 import {
+  ACCOUNT_SLOTS,
+  AccountSlot,
   DedicatedBrokerStatusDto,
   DedicatedStrategyId,
+  MultiAccountStrategyId,
+  parseAccountSlot,
   StrategyBrokerAuthService,
 } from '../services/broker/strategyBrokerAuthService.js';
 import {
@@ -44,6 +49,11 @@ export interface ApiDependencies {
   broadcastState: () => void;
   dedicatedAuths?: Record<DedicatedStrategyId, StrategyBrokerAuthService>;
   dedicatedReconcilers?: Record<DedicatedStrategyId, ReconciliationService>;
+  multiAccountAuths?: Record<
+    MultiAccountStrategyId,
+    Partial<Record<AccountSlot, StrategyBrokerAuthService>>
+  >;
+  allReconcilers?: ReconciliationService[];
 }
 
 const strategyBrokerConnectSchema = z.object({
@@ -131,6 +141,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
     broadcastState,
     dedicatedAuths,
     dedicatedReconcilers,
+    multiAccountAuths,
+    allReconcilers,
   } = deps;
 
   const parseDedicatedStrategyId = (raw: string): DedicatedStrategyId | null => {
@@ -139,64 +151,138 @@ export function createApiRouter(deps: ApiDependencies): Router {
     return null;
   };
 
+  const parseMultiStrategyId = (raw: string): MultiAccountStrategyId | null => {
+    const up = raw.trim().toUpperCase();
+    if (up === 'SENSEX_SQUEEZE' || up === 'SENSEX_EXPIRY' || up === 'NIFTY_INTRADAY') return up;
+    return null;
+  };
+
+  const getSlotAuth = (
+    sid: MultiAccountStrategyId,
+    slot: AccountSlot
+  ): StrategyBrokerAuthService | null => {
+    const fromMulti = multiAccountAuths?.[sid]?.[slot];
+    if (fromMulti) return fromMulti;
+    if (slot === 1 && (sid === 'SENSEX_EXPIRY' || sid === 'NIFTY_INTRADAY')) {
+      return dedicatedAuths?.[sid] ?? null;
+    }
+    return null;
+  };
+
+  /**
+   * Returns all 4 account slot statuses (Account 1..4) for a given strategy.
+   * For SENSEX_SQUEEZE Slot 1, reflects the main website Zebu MYNT account seamlessly.
+   */
+  const getMultiAccountStatuses = async (
+    mainBrokerAccount?: Awaited<ReturnType<BrokerSessionService['getLatestAccount']>>
+  ): Promise<Record<MultiAccountStrategyId, DedicatedBrokerStatusDto[]>> => {
+    const mainAcct = mainBrokerAccount ?? (await brokerSessionService.getLatestAccount());
+    const mainActive = await brokerSessionService.getActiveSession();
+    const mainConnected = Boolean(mainActive && mainAcct?.isConnected);
+
+    const buildForStrategy = async (
+      sid: MultiAccountStrategyId
+    ): Promise<DedicatedBrokerStatusDto[]> => {
+      return Promise.all(
+        ACCOUNT_SLOTS.map(async (slot): Promise<DedicatedBrokerStatusDto> => {
+          if (sid === 'SENSEX_SQUEEZE' && slot === 1) {
+            return {
+              strategyId: 'SENSEX_SQUEEZE',
+              accountSlot: 1,
+              broker_name: 'Zebu MYNT',
+              broker_connected: mainConnected,
+              broker_user_id_masked: mainConnected && mainAcct ? maskSecret(mainAcct.clientId) : null,
+              available_margin:
+                mainConnected && mainAcct ? d(mainAcct.availableMargin).toFixed(2) : '0.00',
+              expires_at:
+                mainConnected && mainAcct?.expiresAt ? mainAcct.expiresAt.toISOString() : null,
+            };
+          }
+          const auth = getSlotAuth(sid, slot);
+          if (auth) return auth.getStatus();
+          return {
+            strategyId: sid,
+            accountSlot: slot,
+            broker_name: `zebu_strategy_${sid.toLowerCase()}${slot === 1 ? '' : `_${slot}`}`,
+            broker_connected: false,
+            broker_user_id_masked: null,
+            available_margin: '0.00',
+            expires_at: null,
+          };
+        })
+      );
+    };
+
+    const [sq, sx, nf] = await Promise.all([
+      buildForStrategy('SENSEX_SQUEEZE'),
+      buildForStrategy('SENSEX_EXPIRY'),
+      buildForStrategy('NIFTY_INTRADAY'),
+    ]);
+    return {
+      SENSEX_SQUEEZE: sq,
+      SENSEX_EXPIRY: sx,
+      NIFTY_INTRADAY: nf,
+    };
+  };
+
   /**
    * Mandatory LIVE Safety Guards for dedicated-account strategies (`SENSEX_EXPIRY`, `NIFTY_INTRADAY`):
-   * 1. Requires its own active dedicated Zebu MYNT QuickAuth session (never falls back to main).
-   * 2. Same-Account Block: refuses to run LIVE with the same Client ID as the main website Zebu account
-   *    while main-account strategy (`SENSEX_SQUEEZE`) is enabled.
+   * 1. Requires at least ONE active dedicated Zebu MYNT QuickAuth session across Accounts 1..4.
+   * 2. Same-Account Block: prevents two active strategies (or two slots of the same strategy)
+   *    from using the exact same Zebu Client ID simultaneously.
    */
   const validateDedicatedStrategyForLive = async (
     sid: DedicatedStrategyId,
     mainSqueezeEnabled: boolean
   ): Promise<{ ok: true } | { ok: false; status: number; error: string }> => {
-    const auth = dedicatedAuths?.[sid];
     const label = STRATEGY_META[sid].shortName;
-    if (!auth) {
-      return {
-        ok: false,
-        status: 400,
-        error: `Connect a dedicated Zebu MYNT account inside ${label} before starting LIVE mode.`,
-      };
+    const activeSessions: Array<{ slot: AccountSlot; uid: string }> = [];
+    for (const slot of ACCOUNT_SLOTS) {
+      const auth = getSlotAuth(sid, slot);
+      if (!auth) continue;
+      const active = await auth.getActiveSession();
+      if (active) {
+        activeSessions.push({ slot, uid: active.bundle.uid.trim().toUpperCase() });
+      }
     }
-    const active = await auth.getActiveSession();
-    if (!active) {
+
+    if (activeSessions.length === 0) {
       return {
         ok: false,
         status: 400,
-        error: `Connect a dedicated Zebu MYNT account inside ${label} before starting LIVE mode.`,
+        error: `Connect at least one dedicated Zebu MYNT account inside ${label} before starting LIVE mode.`,
       };
     }
 
     if (mainSqueezeEnabled) {
       const mainActive = await brokerSessionService.getActiveSession();
-      if (
-        mainActive &&
-        mainActive.bundle.uid.trim().toUpperCase() === active.bundle.uid.trim().toUpperCase()
-      ) {
+      const mainUid = mainActive?.bundle.uid.trim().toUpperCase();
+      if (mainUid && activeSessions.some((s) => s.uid === mainUid)) {
         return {
           ok: false,
           status: 409,
-          error: `${label} cannot use the same Zebu account (${active.bundle.uid}) as the main website while SENSEX Squeeze is active. Connect a different Zebu MYNT account inside ${label}.`,
+          error: `${label} cannot use the same Zebu account (${mainActive!.bundle.uid}) as the main website while SENSEX Squeeze is active. Connect a different Zebu MYNT account inside ${label}.`,
         };
       }
     }
 
-    // Also block SENSEX_EXPIRY and NIFTY_INTRADAY from sharing the same Zebu account when both are enabled
     const otherSid: DedicatedStrategyId =
       sid === 'SENSEX_EXPIRY' ? 'NIFTY_INTRADAY' : 'SENSEX_EXPIRY';
     const currentCfg = await strategyEngine.getOrCreateConfig();
     const otherEnabled = extractStrategyConfigs(currentCfg)[otherSid].enabled;
-    if (otherEnabled && dedicatedAuths?.[otherSid]) {
-      const otherActive = await dedicatedAuths[otherSid].getActiveSession();
-      if (
-        otherActive &&
-        otherActive.bundle.uid.trim().toUpperCase() === active.bundle.uid.trim().toUpperCase()
-      ) {
-        return {
-          ok: false,
-          status: 409,
-          error: `${label} cannot use the same Zebu account (${active.bundle.uid}) as ${STRATEGY_META[otherSid].shortName}. Connect 3 separate Zebu MYNT accounts for 3 independent strategies.`,
-        };
+    if (otherEnabled) {
+      for (const slot of ACCOUNT_SLOTS) {
+        const otherAuth = getSlotAuth(otherSid, slot);
+        if (!otherAuth) continue;
+        const otherActive = await otherAuth.getActiveSession();
+        const otherUid = otherActive?.bundle.uid.trim().toUpperCase();
+        if (otherUid && activeSessions.some((s) => s.uid === otherUid)) {
+          return {
+            ok: false,
+            status: 409,
+            error: `${label} cannot use the same Zebu account (${otherActive!.bundle.uid}) as ${STRATEGY_META[otherSid].shortName}. Use separate Zebu MYNT accounts for independent strategies.`,
+          };
+        }
       }
     }
 
@@ -206,31 +292,10 @@ export function createApiRouter(deps: ApiDependencies): Router {
   const getDedicatedStatuses = async (): Promise<
     Record<DedicatedStrategyId, DedicatedBrokerStatusDto>
   > => {
-    const [expStatus, nifStatus] = await Promise.all([
-      dedicatedAuths?.SENSEX_EXPIRY
-        ? dedicatedAuths.SENSEX_EXPIRY.getStatus()
-        : Promise.resolve({
-            strategyId: 'SENSEX_EXPIRY' as const,
-            broker_name: 'zebu_strategy_sensex_expiry',
-            broker_connected: false,
-            broker_user_id_masked: null,
-            available_margin: '0.00',
-            expires_at: null,
-          }),
-      dedicatedAuths?.NIFTY_INTRADAY
-        ? dedicatedAuths.NIFTY_INTRADAY.getStatus()
-        : Promise.resolve({
-            strategyId: 'NIFTY_INTRADAY' as const,
-            broker_name: 'zebu_strategy_nifty_intraday',
-            broker_connected: false,
-            broker_user_id_masked: null,
-            available_margin: '0.00',
-            expires_at: null,
-          }),
-    ]);
+    const multi = await getMultiAccountStatuses();
     return {
-      SENSEX_EXPIRY: expStatus,
-      NIFTY_INTRADAY: nifStatus,
+      SENSEX_EXPIRY: multi.SENSEX_EXPIRY[0],
+      NIFTY_INTRADAY: multi.NIFTY_INTRADAY[0],
     };
   };
 
@@ -311,6 +376,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
         return {
           id: p.id,
           strategyId: p.strategyId || 'SENSEX_SQUEEZE',
+          accountSlot: p.accountSlot ?? 1,
+          brokerClientIdMasked: p.brokerClientId ? maskSecret(p.brokerClientId) : null,
           exchange: p.exchange,
           token: p.token,
           tradingSymbol: p.tradingSymbol,
@@ -347,6 +414,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const sensexCandles = formatCandles(sensexCandlesRaw);
       const niftyCandles = formatCandles(niftyCandlesRaw);
 
+      const multiStatuses = await getMultiAccountStatuses(brokerAccount);
+
       const buildStrategyDashboard = (sid: ManagedStrategyId) => {
         const meta = STRATEGY_META[sid];
         const stCfg = allConfigs[sid];
@@ -364,8 +433,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
         const stPrimary = stPositions[0] ?? null;
         const idxTick = sid === 'NIFTY_INTRADAY' ? niftyTick : sensexTick;
 
-        const dedStatus =
-          sid === 'SENSEX_EXPIRY' || sid === 'NIFTY_INTRADAY' ? dedicatedStatuses[sid] : null;
+        const stAccounts = multiStatuses[sid];
+        const connectedAccounts = stAccounts.filter((a) => a.broker_connected);
+        const combinedAvailableMargin = connectedAccounts.reduce(
+          (acc, a) => acc.plus(d(a.available_margin)),
+          d(0)
+        );
+        const primaryAcct = connectedAccounts[0] ?? stAccounts[0];
 
         return {
           id: sid,
@@ -379,14 +453,12 @@ export function createApiRouter(deps: ApiDependencies): Router {
           enabled: stCfg.enabled,
           config: stCfg,
           requiresDedicatedAccount: sid === 'SENSEX_EXPIRY' || sid === 'NIFTY_INTRADAY',
-          broker_connected: dedStatus ? dedStatus.broker_connected : Boolean(brokerAccount?.isConnected),
-          broker_user_id_masked: dedStatus ? dedStatus.broker_user_id_masked : null,
-          broker_available_margin: dedStatus
-            ? dedStatus.available_margin
-            : brokerAccount
-              ? d(brokerAccount.availableMargin).toFixed(2)
-              : '0.00',
-          broker_expires_at: dedStatus ? dedStatus.expires_at : null,
+          broker_connected: connectedAccounts.length > 0,
+          broker_user_id_masked: primaryAcct?.broker_user_id_masked ?? null,
+          broker_available_margin: combinedAvailableMargin.toFixed(2),
+          broker_expires_at: primaryAcct?.expires_at ?? null,
+          connectedAccountsCount: connectedAccounts.length,
+          accounts: stAccounts,
           kpis: {
             indexLtp: idxTick ? idxTick.ltp.toFixed(2) : null,
             openingReference: stState.openingReference
@@ -524,7 +596,111 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
   });
 
-  // Dedicated Zebu MYNT QuickAuth endpoints ONLY for SENSEX_EXPIRY and NIFTY_INTRADAY
+  // Multi-Account Zebu MYNT QuickAuth endpoints (Account 1..4 per strategy)
+  router.post('/strategies/:strategyId/accounts/:slot/connect', async (req: Request, res: Response) => {
+    try {
+      const sid = parseMultiStrategyId(String(req.params.strategyId));
+      const slot = parseAccountSlot(req.params.slot);
+      if (!sid || !slot) {
+        res.status(400).json({ error: 'Invalid strategyId or account slot (must be 1, 2, 3, or 4).' });
+        return;
+      }
+      if (sid === 'SENSEX_SQUEEZE' && slot === 1) {
+        res.status(400).json({
+          error: 'SENSEX Squeeze Account 1 is the main website Zebu account — connect it on the Zebu Account page.',
+        });
+        return;
+      }
+      const auth = getSlotAuth(sid, slot);
+      if (!auth) {
+        res.status(404).json({ error: `Account slot ${slot} is not configured for ${sid}.` });
+        return;
+      }
+
+      const parsed = strategyBrokerConnectSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues.map((i) => i.message).join('; ') });
+        return;
+      }
+
+      // Prevent connecting the exact same Zebu Client ID to two different slots of the SAME strategy
+      const incomingUid = parsed.data.user_id.trim().toUpperCase();
+      for (const otherSlot of ACCOUNT_SLOTS) {
+        if (otherSlot === slot) continue;
+        if (sid === 'SENSEX_SQUEEZE' && otherSlot === 1) {
+          const mainActive = await brokerSessionService.getActiveSession();
+          if (mainActive && mainActive.bundle.uid.trim().toUpperCase() === incomingUid) {
+            res.status(409).json({
+              error: `Client ID ${parsed.data.user_id} is already connected as Account 1 of ${STRATEGY_META[sid].shortName}. Connect a different Zebu account to Account ${slot}.`,
+            });
+            return;
+          }
+        } else {
+          const otherAuth = getSlotAuth(sid, otherSlot);
+          const otherActive = otherAuth ? await otherAuth.getActiveSession() : null;
+          if (otherActive && otherActive.bundle.uid.trim().toUpperCase() === incomingUid) {
+            res.status(409).json({
+              error: `Client ID ${parsed.data.user_id} is already connected as Account ${otherSlot} of ${STRATEGY_META[sid].shortName}. Connect a different Zebu account to Account ${slot}.`,
+            });
+            return;
+          }
+        }
+      }
+
+      const status = await auth.connect(parsed.data);
+      broadcastState();
+      res.json({ ok: true, ...status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Dedicated Zebu login failed' });
+    }
+  });
+
+  router.post('/strategies/:strategyId/accounts/:slot/disconnect', async (req: Request, res: Response) => {
+    try {
+      const sid = parseMultiStrategyId(String(req.params.strategyId));
+      const slot = parseAccountSlot(req.params.slot);
+      if (!sid || !slot) {
+        res.status(400).json({ error: 'Invalid strategyId or account slot (must be 1, 2, 3, or 4).' });
+        return;
+      }
+      const auth = getSlotAuth(sid, slot);
+      if (!auth) {
+        res.status(404).json({ error: `Account slot ${slot} is not configured for ${sid}.` });
+        return;
+      }
+
+      const status = await auth.disconnect();
+      strategyEngine.invalidateConfigCache();
+      broadcastState();
+      res.json({ ok: true, ...status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Dedicated Zebu disconnect failed' });
+    }
+  });
+
+  router.post('/strategies/:strategyId/accounts/:slot/test', async (req: Request, res: Response) => {
+    try {
+      const sid = parseMultiStrategyId(String(req.params.strategyId));
+      const slot = parseAccountSlot(req.params.slot);
+      if (!sid || !slot) {
+        res.status(400).json({ error: 'Invalid strategyId or account slot (must be 1, 2, 3, or 4).' });
+        return;
+      }
+      const auth = getSlotAuth(sid, slot);
+      if (!auth) {
+        res.status(404).json({ error: `Account slot ${slot} is not configured for ${sid}.` });
+        return;
+      }
+
+      const status = await auth.testAndRefreshMargin();
+      broadcastState();
+      res.json({ ok: true, ...status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Dedicated Zebu test failed' });
+    }
+  });
+
+  // Backward-compatible Slot 1 Zebu MYNT QuickAuth endpoints for SENSEX_EXPIRY and NIFTY_INTRADAY
   router.post('/strategies/:strategyId/account/connect', async (req: Request, res: Response) => {
     try {
       const sid = parseDedicatedStrategyId(String(req.params.strategyId));
@@ -659,7 +835,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
         return;
       }
       const summary = await reconciliationService.reconcileNow();
-      if (dedicatedReconcilers) {
+      if (allReconcilers && allReconcilers.length > 0) {
+        await Promise.allSettled(
+          allReconcilers
+            .filter((r) => r !== reconciliationService)
+            .map((r) => r.reconcileNow().catch(() => null))
+        );
+      } else if (dedicatedReconcilers) {
         await Promise.all([
           dedicatedReconcilers.SENSEX_EXPIRY.reconcileNow().catch(() => null),
           dedicatedReconcilers.NIFTY_INTRADAY.reconcileNow().catch(() => null),
@@ -690,7 +872,10 @@ export function createApiRouter(deps: ApiDependencies): Router {
         res.status(404).json({ error: 'Position not found.' });
         return;
       }
-      const targetEngine = strategyEngine.getExecutionEngineForStrategy(pos.strategyId);
+      const targetEngine = strategyEngine.getExecutionEngineForStrategy(
+        pos.strategyId,
+        pos.accountSlot ?? 1
+      );
       const result = await targetEngine.exitPositionSafely({
         positionId: pos.id,
         purpose: 'MANUAL_EXIT',
@@ -843,6 +1028,9 @@ export function createApiRouter(deps: ApiDependencies): Router {
       res.json({
         trades: trades.map((t) => ({
           id: t.id,
+          strategyId: t.strategyId || 'SENSEX_SQUEEZE',
+          accountSlot: t.accountSlot ?? 1,
+          brokerClientIdMasked: t.brokerClientId ? maskSecret(t.brokerClientId) : null,
           tradingDate: t.tradingDate,
           exchange: t.exchange,
           tradingSymbol: t.tradingSymbol,
@@ -877,6 +1065,9 @@ export function createApiRouter(deps: ApiDependencies): Router {
       res.json({
         orders: orders.map((o) => ({
           id: o.id,
+          strategyId: o.strategyId || 'SENSEX_SQUEEZE',
+          accountSlot: o.accountSlot ?? 1,
+          brokerClientIdMasked: o.brokerClientId ? maskSecret(o.brokerClientId) : null,
           mode: o.mode,
           exchange: o.exchange,
           tradingSymbol: o.tradingSymbol,
@@ -902,10 +1093,11 @@ export function createApiRouter(deps: ApiDependencies): Router {
   // 6. SETTINGS + LIVE ALLOCATION PREVIEW
   router.get('/settings', async (_req: Request, res: Response) => {
     try {
-      const [config, brokerAccount, dedicatedBrokers] = await Promise.all([
+      const [config, brokerAccount, dedicatedBrokers, multiAccountBrokers] = await Promise.all([
         strategyEngine.getOrCreateConfig(),
         brokerSessionService.getLatestAccount(),
         getDedicatedStatuses(),
+        getMultiAccountStatuses(),
       ]);
 
       res.json({
@@ -935,6 +1127,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
           lastMarginSyncAt: brokerAccount?.lastMarginSyncAt?.toISOString() ?? null,
         },
         dedicatedBrokers,
+        multiAccountBrokers,
         allowedStrikeCounts: ALLOWED_STRIKE_COUNTS,
       });
     } catch (err) {

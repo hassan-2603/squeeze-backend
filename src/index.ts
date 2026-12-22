@@ -9,12 +9,15 @@ import { zebuClient } from './services/broker/zebuClient.js';
 import { zebuWsClient } from './services/broker/zebuWsClient.js';
 import { BrokerSessionService } from './services/broker/brokerSessionService.js';
 import {
+  ACCOUNT_SLOTS,
+  AccountSlot,
   DedicatedStrategyId,
+  MultiAccountStrategyId,
   StrategyBrokerAuthService,
 } from './services/broker/strategyBrokerAuthService.js';
 import { ExecutionEngine } from './services/execution/executionEngine.js';
 import { ReconciliationService } from './services/execution/reconciliationService.js';
-import { StrategyEngine } from './services/strategy/strategyEngine.js';
+import { AccountExecutionBackend, StrategyEngine } from './services/strategy/strategyEngine.js';
 import { realtimeWsHub } from './services/realtime/wsHub.js';
 import { executionLogger } from './services/logging/executionLogger.js';
 import { runStartupRecovery } from './services/recovery/startupRecovery.js';
@@ -50,17 +53,66 @@ const broadcastOrderPositionCallbacks = {
 
 const executionEngine = new ExecutionEngine(zebuClient, broadcastOrderPositionCallbacks);
 
-// Completely isolated Zebu QuickAuth + ExecutionEngine instances ONLY for SENSEX_EXPIRY and NIFTY_INTRADAY
-const expiryBrokerAuth = new StrategyBrokerAuthService('SENSEX_EXPIRY');
-const niftyBrokerAuth = new StrategyBrokerAuthService('NIFTY_INTRADAY');
-const expiryExecutionEngine = new ExecutionEngine(
-  expiryBrokerAuth.getClient(),
-  broadcastOrderPositionCallbacks
-);
-const niftyExecutionEngine = new ExecutionEngine(
-  niftyBrokerAuth.getClient(),
-  broadcastOrderPositionCallbacks
-);
+// Build 4 completely isolated Zebu account slots (Account 1..4) for EVERY strategy:
+// - SENSEX_SQUEEZE Slot 1 = existing main Zebu MYNT account (drives shared NorenWSTP market feed)
+// - SENSEX_SQUEEZE Slots 2..4 = dedicated isolated Zebu MYNT accounts
+// - SENSEX_EXPIRY  Slots 1..4 = dedicated isolated Zebu MYNT accounts
+// - NIFTY_INTRADAY Slots 1..4 = dedicated isolated Zebu MYNT accounts
+// Every slot owns its own ZebuMyntClient, <10 orders/sec GlobalOrderRateLimiter, ExecutionEngine & ReconciliationService.
+const multiAccountAuths: Record<
+  MultiAccountStrategyId,
+  Partial<Record<AccountSlot, StrategyBrokerAuthService>>
+> = {
+  SENSEX_SQUEEZE: {},
+  SENSEX_EXPIRY: {},
+  NIFTY_INTRADAY: {},
+};
+
+const hasOtherConnectedSlotFor = (
+  sid: MultiAccountStrategyId,
+  excludeSlot: AccountSlot
+) => async (): Promise<boolean> => {
+  for (const s of ACCOUNT_SLOTS) {
+    if (s === excludeSlot) continue;
+    if (sid === 'SENSEX_SQUEEZE' && s === 1) {
+      if (await brokerSessionService.getActiveSession()) return true;
+    } else {
+      const auth = multiAccountAuths[sid][s];
+      if (auth && (await auth.getActiveSession())) return true;
+    }
+  }
+  return false;
+};
+
+const multiAccountBackends: Record<MultiAccountStrategyId, AccountExecutionBackend[]> = {
+  SENSEX_SQUEEZE: [
+    { accountSlot: 1, broker: zebuClient, executionEngine },
+  ],
+  SENSEX_EXPIRY: [],
+  NIFTY_INTRADAY: [],
+};
+
+for (const sid of ['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const) {
+  for (const slot of ACCOUNT_SLOTS) {
+    if (sid === 'SENSEX_SQUEEZE' && slot === 1) continue;
+    const auth = new StrategyBrokerAuthService(sid, undefined, slot, {
+      hasOtherConnectedSlots: hasOtherConnectedSlotFor(sid, slot),
+    });
+    const eng = new ExecutionEngine(auth.getClient(), broadcastOrderPositionCallbacks);
+    multiAccountAuths[sid][slot] = auth;
+    multiAccountBackends[sid].push({
+      accountSlot: slot,
+      auth,
+      broker: auth.getClient(),
+      executionEngine: eng,
+    });
+  }
+}
+
+const expiryBrokerAuth = multiAccountAuths.SENSEX_EXPIRY[1]!;
+const niftyBrokerAuth = multiAccountAuths.NIFTY_INTRADAY[1]!;
+const expiryExecutionEngine = multiAccountBackends.SENSEX_EXPIRY[0].executionEngine;
+const niftyExecutionEngine = multiAccountBackends.NIFTY_INTRADAY[0].executionEngine;
 
 const dedicatedBackends: Record<
   DedicatedStrategyId,
@@ -75,56 +127,72 @@ const strategyEngine = new StrategyEngine(
   zebuWsClient,
   executionEngine,
   undefined,
-  dedicatedBackends
+  dedicatedBackends,
+  multiAccountBackends
 );
 
 const onAtmBrokerSlCascade = (
   strategyId: string,
+  accountSlot: number,
   exitKind: 'SL_HIT' | 'BREAKEVEN_EXIT',
   atmSymbol: string
 ) => {
   void strategyEngine.executeAtomicStrategyExit(
     {
       reason: 'SL',
-      label: `ATM_EXCHANGE_${exitKind}_CASCADE [${strategyId}] (${atmSymbol} closed on MYNT — exiting remaining sibling strikes at live price)`,
+      label: `ATM_EXCHANGE_${exitKind}_CASCADE [${strategyId} · Acct ${accountSlot}] (${atmSymbol} closed on MYNT — exiting remaining sibling strikes in Acct ${accountSlot} at live price)`,
       immediate: true,
     },
-    strategyId as 'SENSEX_SQUEEZE' | 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY'
+    strategyId as 'SENSEX_SQUEEZE' | 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY',
+    accountSlot as AccountSlot
   );
 };
 
-// Main ReconciliationService strictly scoped to SENSEX_SQUEEZE & main website Zebu account
+// Main ReconciliationService strictly scoped to SENSEX_SQUEEZE Slot 1 & main website Zebu account
 const reconciliationService = new ReconciliationService(
   zebuClient,
   zebuWsClient,
   executionEngine,
   (strategyId) => strategyEngine.getStrategy(strategyId),
-  { strategyId: 'SENSEX_SQUEEZE', onAtmBrokerSlTriggered: onAtmBrokerSlCascade }
+  { strategyId: 'SENSEX_SQUEEZE', accountSlot: 1, onAtmBrokerSlTriggered: onAtmBrokerSlCascade }
 );
 
-// Dedicated isolated ReconciliationServices for SENSEX_EXPIRY and NIFTY_INTRADAY (never fall back to main!)
-const expiryReconciliationService = new ReconciliationService(
-  expiryBrokerAuth.getClient(),
-  zebuWsClient,
-  expiryExecutionEngine,
-  (strategyId) => strategyEngine.getStrategy(strategyId),
-  {
-    strategyId: 'SENSEX_EXPIRY',
-    ensureActiveSession: async () => Boolean(await expiryBrokerAuth.getActiveSession()),
-    onAtmBrokerSlTriggered: onAtmBrokerSlCascade,
+// Dedicated isolated ReconciliationServices for every additional slot (11 dedicated slots total)
+const allDedicatedAuths: StrategyBrokerAuthService[] = [];
+const allDedicatedReconcilers: ReconciliationService[] = [];
+const dedicatedSlotReconcilers: Record<
+  MultiAccountStrategyId,
+  Partial<Record<AccountSlot, ReconciliationService>>
+> = {
+  SENSEX_SQUEEZE: { 1: reconciliationService },
+  SENSEX_EXPIRY: {},
+  NIFTY_INTRADAY: {},
+};
+
+for (const sid of ['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const) {
+  for (const backend of multiAccountBackends[sid]) {
+    if (!backend.auth) continue;
+    const slotAuth = backend.auth;
+    allDedicatedAuths.push(slotAuth);
+    const rec = new ReconciliationService(
+      slotAuth.getClient(),
+      zebuWsClient,
+      backend.executionEngine,
+      (strategyId) => strategyEngine.getStrategy(strategyId),
+      {
+        strategyId: sid,
+        accountSlot: backend.accountSlot,
+        ensureActiveSession: async () => Boolean(await slotAuth.getActiveSession()),
+        onAtmBrokerSlTriggered: onAtmBrokerSlCascade,
+      }
+    );
+    allDedicatedReconcilers.push(rec);
+    dedicatedSlotReconcilers[sid][backend.accountSlot] = rec;
   }
-);
-const niftyReconciliationService = new ReconciliationService(
-  niftyBrokerAuth.getClient(),
-  zebuWsClient,
-  niftyExecutionEngine,
-  (strategyId) => strategyEngine.getStrategy(strategyId),
-  {
-    strategyId: 'NIFTY_INTRADAY',
-    ensureActiveSession: async () => Boolean(await niftyBrokerAuth.getActiveSession()),
-    onAtmBrokerSlTriggered: onAtmBrokerSlCascade,
-  }
-);
+}
+
+const expiryReconciliationService = dedicatedSlotReconcilers.SENSEX_EXPIRY[1]!;
+const niftyReconciliationService = dedicatedSlotReconcilers.NIFTY_INTRADAY[1]!;
 
 const onAnyReconciled = () => {
   void strategyEngine.refreshOpenPositionsCache();
@@ -145,8 +213,9 @@ const broadcastState = () => {
 
 strategyEngine.setOnStateChanged(broadcastState);
 reconciliationService.setOnReconciled(onAnyReconciled);
-expiryReconciliationService.setOnReconciled(onAnyReconciled);
-niftyReconciliationService.setOnReconciled(onAnyReconciled);
+for (const dr of allDedicatedReconcilers) {
+  dr.setOnReconciled(onAnyReconciled);
+}
 
 // Self-healing 1-minute SENSEX (BSE|1) & NIFTY (NSE|26000) candle backfill from Zebu TPSeries on NorenWSTP connect/reconnect
 async function backfillTodayIndexCandles(): Promise<void> {
@@ -320,12 +389,32 @@ executionLogger.subscribe((entry) => {
 
 // Broadcast authoritative IST server clock every 1 second + Multi-Account Auto-Login & Data Refresh Scheduler
 const lastAutoLoginSlotKeys: Record<string, string> = {};
-const autoLoginPendingForDate: Record<string, string | null> = {
-  MAIN: null,
-  SENSEX_EXPIRY: null,
-  NIFTY_INTRADAY: null,
-};
+const autoLoginPendingForDate: Record<string, string | null> = {};
 let lastMarginRefreshSlotKey = '';
+
+const autoLoginTargets: Array<{
+  key: string;
+  label: string;
+  isAuthenticated: () => boolean;
+  runAutoLogin: (triggerLabel: string) => Promise<boolean>;
+  onSuccess?: () => void;
+}> = [
+  {
+    key: 'SENSEX_SQUEEZE:1',
+    label: 'Main Zebu MYNT (SENSEX_SQUEEZE · Acct 1)',
+    isAuthenticated: () => zebuClient.isAuthenticated(),
+    runAutoLogin: (t) => brokerSessionService.autoLoginFromSavedCredentials(t),
+    onSuccess: () => {
+      void backfillTodayIndexCandles();
+    },
+  },
+  ...allDedicatedAuths.map((auth) => ({
+    key: `${auth.strategyId}:${auth.accountSlot}`,
+    label: `Dedicated Zebu MYNT (${auth.strategyId} · Acct ${auth.accountSlot})`,
+    isAuthenticated: () => auth.getClient().isAuthenticated(),
+    runAutoLogin: (t: string) => auth.autoLoginFromSavedCredentials(t),
+  })),
+];
 
 setInterval(() => {
   const clock = getIstClock();
@@ -347,38 +436,8 @@ setInterval(() => {
     (clock.hour > 8 || (clock.hour === 8 && clock.minute >= 50)) &&
     clock.hour < 16;
 
-  // 1. Automatic QuickAuth login at 08:45 AM IST sharp for each account that has saved encrypted credentials.
-  //    Each account tracks its own retry state independently so one account failing NEVER affects another.
-  const autoLoginTargets: Array<{
-    key: 'MAIN' | 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY';
-    label: string;
-    isAuthenticated: () => boolean;
-    runAutoLogin: (triggerLabel: string) => Promise<boolean>;
-    onSuccess?: () => void;
-  }> = [
-    {
-      key: 'MAIN',
-      label: 'Main Zebu MYNT (SENSEX_SQUEEZE)',
-      isAuthenticated: () => zebuClient.isAuthenticated(),
-      runAutoLogin: (t) => brokerSessionService.autoLoginFromSavedCredentials(t),
-      onSuccess: () => {
-        void backfillTodayIndexCandles();
-      },
-    },
-    {
-      key: 'SENSEX_EXPIRY',
-      label: 'Dedicated Zebu MYNT (SENSEX_EXPIRY)',
-      isAuthenticated: () => expiryBrokerAuth.getClient().isAuthenticated(),
-      runAutoLogin: (t) => expiryBrokerAuth.autoLoginFromSavedCredentials(t),
-    },
-    {
-      key: 'NIFTY_INTRADAY',
-      label: 'Dedicated Zebu MYNT (NIFTY_INTRADAY)',
-      isAuthenticated: () => niftyBrokerAuth.getClient().isAuthenticated(),
-      runAutoLogin: (t) => niftyBrokerAuth.autoLoginFromSavedCredentials(t),
-    },
-  ];
-
+  // 1. Automatic QuickAuth login at 08:45 AM IST sharp for ALL accounts (1..4 across all strategies)
+  //    that have saved encrypted credentials. Each account tracks its own retry state independently.
   for (const target of autoLoginTargets) {
     const isRetrySlot = isFiveMinWindow && autoLoginPendingForDate[target.key] === clock.tradingDate;
     if ((isPrimary0845Slot || isRetrySlot) && lastAutoLoginSlotKeys[target.key] !== slotKey) {
@@ -395,7 +454,6 @@ setInterval(() => {
         void target
           .runAutoLogin(triggerLabel)
           .then((attemptedAndOk) => {
-            // Clear pending flag if login succeeded OR if this account has no saved encrypted credentials
             autoLoginPendingForDate[target.key] = null;
             if (attemptedAndOk) {
               broadcastState();
@@ -412,8 +470,8 @@ setInterval(() => {
     }
   }
 
-  // 2. Auto-refresh live margin (/Limits) & push fresh state to dashboard every 5 min (08:50–15:25 IST)
-  //    for all authenticated accounts independently so late-arriving BOD margin/funds update on their own.
+  // 2. Auto-refresh live margin (/Limits) & push fresh state every 5 min (08:50–15:25 IST)
+  //    for all authenticated accounts (Slots 1..4 across all strategies) independently.
   const isMarginSyncWindow =
     clock.minute % 5 === 0 &&
     clock.second >= 10 &&
@@ -427,11 +485,10 @@ setInterval(() => {
     if (zebuClient.isAuthenticated()) {
       refreshTasks.push(brokerSessionService.testSession().catch(() => null));
     }
-    if (expiryBrokerAuth.getClient().isAuthenticated()) {
-      refreshTasks.push(expiryBrokerAuth.testAndRefreshMargin().catch(() => null));
-    }
-    if (niftyBrokerAuth.getClient().isAuthenticated()) {
-      refreshTasks.push(niftyBrokerAuth.testAndRefreshMargin().catch(() => null));
+    for (const auth of allDedicatedAuths) {
+      if (auth.getClient().isAuthenticated()) {
+        refreshTasks.push(auth.testAndRefreshMargin().catch(() => null));
+      }
     }
     if (refreshTasks.length > 0) {
       void Promise.all(refreshTasks).then(() => {
@@ -457,6 +514,8 @@ const apiRouter = createApiRouter({
     SENSEX_EXPIRY: expiryReconciliationService,
     NIFTY_INTRADAY: niftyReconciliationService,
   },
+  multiAccountAuths,
+  allReconcilers: [reconciliationService, ...allDedicatedReconcilers],
 });
 
 app.use('/api', apiRouter);
@@ -470,8 +529,8 @@ server.listen(env.PORT, () => {
     brokerSessionService,
     reconciliationService,
     strategyEngine,
-    dedicatedAuths: [expiryBrokerAuth, niftyBrokerAuth],
-    dedicatedReconcilers: [expiryReconciliationService, niftyReconciliationService],
+    dedicatedAuths: allDedicatedAuths,
+    dedicatedReconcilers: allDedicatedReconcilers,
   }).catch((err) => {
     console.error('[Startup Recovery] Non-fatal error (verify PostgreSQL DATABASE_URL):', err);
   });

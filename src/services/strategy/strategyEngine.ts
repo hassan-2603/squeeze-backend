@@ -15,9 +15,17 @@ import {
 } from '../allocation/capitalAllocator.js';
 import { ExecutionEngine } from '../execution/executionEngine.js';
 import {
+  AccountSlot,
   DedicatedStrategyId,
   StrategyBrokerAuthService,
 } from '../broker/strategyBrokerAuthService.js';
+
+export interface AccountExecutionBackend {
+  accountSlot: AccountSlot;
+  auth?: StrategyBrokerAuthService;
+  broker: IBrokerClient;
+  executionEngine: ExecutionEngine;
+}
 import { executionLogger } from '../logging/executionLogger.js';
 import { IStrategy, StrategyExitInstruction, StrategySignal } from './strategyInterface.js';
 import { SensexSqueezeEverydayStrategy } from './sensexSqueezeEverydayStrategy.js';
@@ -49,6 +57,7 @@ export class StrategyEngine {
     DedicatedStrategyId,
     { auth: StrategyBrokerAuthService; executionEngine: ExecutionEngine }
   >;
+  private multiAccountBackends?: Partial<Record<ManagedStrategyId, AccountExecutionBackend[]>>;
 
   constructor(
     private readonly broker: IBrokerClient,
@@ -58,19 +67,53 @@ export class StrategyEngine {
     dedicatedBackends?: Record<
       DedicatedStrategyId,
       { auth: StrategyBrokerAuthService; executionEngine: ExecutionEngine }
-    >
+    >,
+    multiAccountBackends?: Partial<Record<ManagedStrategyId, AccountExecutionBackend[]>>
   ) {
     this.strategy = strategy ?? new SensexSqueezeEverydayStrategy();
     this.expiryStrategy = new SensexExpiryIntradayStrategy();
     this.niftyStrategy = new NiftyIntradayStrategy();
     this.dedicatedBackends = dedicatedBackends;
+    this.multiAccountBackends = multiAccountBackends;
   }
 
-  getDedicatedAuth(strategyId: DedicatedStrategyId): StrategyBrokerAuthService | null {
-    return this.dedicatedBackends?.[strategyId]?.auth ?? null;
+  getDedicatedAuth(strategyId: DedicatedStrategyId, accountSlot: AccountSlot = 1): StrategyBrokerAuthService | null {
+    const multi = this.multiAccountBackends?.[strategyId]?.find((b) => b.accountSlot === accountSlot);
+    if (multi?.auth) return multi.auth;
+    return accountSlot === 1 ? this.dedicatedBackends?.[strategyId]?.auth ?? null : null;
   }
 
-  getExecutionEngineForStrategy(strategyId: string): ExecutionEngine {
+  getAccountBackendsForStrategy(strategyId: ManagedStrategyId): AccountExecutionBackend[] {
+    const multi = this.multiAccountBackends?.[strategyId];
+    if (multi && multi.length > 0) return multi;
+
+    // Backward-compatible single-account fallback (Slot 1)
+    if (strategyId === 'SENSEX_EXPIRY' || strategyId === 'NIFTY_INTRADAY') {
+      const ded = this.dedicatedBackends?.[strategyId];
+      if (!ded) return [];
+      return [
+        {
+          accountSlot: 1,
+          auth: ded.auth,
+          broker: ded.auth.getClient(),
+          executionEngine: ded.executionEngine,
+        },
+      ];
+    }
+    return [
+      {
+        accountSlot: 1,
+        broker: this.broker,
+        executionEngine: this.executionEngine,
+      },
+    ];
+  }
+
+  getExecutionEngineForStrategy(strategyId: string, accountSlot = 1): ExecutionEngine {
+    const sid = strategyId as ManagedStrategyId;
+    const multi = this.multiAccountBackends?.[sid]?.find((b) => b.accountSlot === accountSlot);
+    if (multi) return multi.executionEngine;
+
     if (strategyId === 'SENSEX_EXPIRY' || strategyId === 'NIFTY_INTRADAY') {
       const dedicated = this.dedicatedBackends?.[strategyId];
       if (!dedicated) {
@@ -81,23 +124,17 @@ export class StrategyEngine {
     return this.executionEngine;
   }
 
-  private async getAuthorizedOrderBroker(strategyId: ManagedStrategyId): Promise<IBrokerClient> {
-    if (strategyId === 'SENSEX_EXPIRY' || strategyId === 'NIFTY_INTRADAY') {
-      const dedicated = this.dedicatedBackends?.[strategyId];
-      if (!dedicated) {
-        throw new Error(
-          `Connect a dedicated Zebu MYNT account inside ${STRATEGY_META[strategyId].shortName} before starting LIVE mode.`
-        );
-      }
-      const active = await dedicated.auth.getActiveSession();
-      if (!active) {
-        throw new Error(
-          `Connect a dedicated Zebu MYNT account inside ${STRATEGY_META[strategyId].shortName} before starting LIVE mode.`
-        );
-      }
-      return dedicated.auth.getClient();
+  private async resolveAuthorizedBackend(
+    strategyId: ManagedStrategyId,
+    backend: AccountExecutionBackend
+  ): Promise<{ broker: IBrokerClient; clientId: string | null } | null> {
+    if (backend.auth) {
+      const active = await backend.auth.getActiveSession();
+      if (!active) return null;
+      return { broker: backend.auth.getClient(), clientId: active.bundle.uid };
     }
-    return this.broker;
+    if (backend.broker.isAuthenticated && !backend.broker.isAuthenticated()) return null;
+    return { broker: backend.broker, clientId: backend.broker.getSession?.()?.uid ?? null };
   }
 
   invalidateConfigCache(): void {
@@ -465,8 +502,9 @@ export class StrategyEngine {
 
     const nowMs = Date.now();
     for (const pos of openPositions) {
+      const posSlot = (pos.accountSlot ?? 1) as AccountSlot;
       const strat = this.getStrategy(pos.strategyId);
-      const posExecEngine = this.getExecutionEngineForStrategy(pos.strategyId);
+      const posExecEngine = this.getExecutionEngineForStrategy(pos.strategyId, posSlot);
       const avgEntry = d(pos.avgEntryPrice);
       const unrealized = tick.ltp.minus(avgEntry).mul(pos.quantity).toDecimalPlaces(4);
 
@@ -480,20 +518,21 @@ export class StrategyEngine {
       if (!hasPendingBuy && activeSl.gt(0) && tick.ltp.lte(activeSl)) {
         const exitKind = pos.breakevenActivated ? 'BREAKEVEN_EXIT' : 'SL';
         if (pos.strikeRole === 'ATM') {
-          // ATM rule: if ATM hits SL or Breakeven Exit first, immediately exit ATM + all remaining open sibling strikes in THIS strategy ONLY
+          // ATM rule: if ATM hits SL or Breakeven Exit first, immediately exit ATM + all remaining open sibling strikes in THIS (strategyId, accountSlot) ONLY
           await this.executeAtomicStrategyExit(
             {
               reason: 'SL',
-              label: `ATM_${exitKind}_CASCADE [${pos.strategyId}] (${pos.tradingSymbol} LTP ₹${tick.ltp.toFixed(2)} ≤ SL ₹${activeSl.toFixed(2)})`,
+              label: `ATM_${exitKind}_CASCADE [${pos.strategyId} · Acct ${posSlot}] (${pos.tradingSymbol} LTP ₹${tick.ltp.toFixed(2)} ≤ SL ₹${activeSl.toFixed(2)})`,
               immediate: true,
             },
-            pos.strategyId as ManagedStrategyId
+            pos.strategyId as ManagedStrategyId,
+            posSlot
           );
         } else {
           // Non-ATM rule: ONLY this non-ATM strike exits; ATM and all other strikes remain completely unaffected
           await this.executeAtomicPositionExit(pos.id, {
             reason: 'SL',
-            label: `OPTION_${exitKind}_TRIGGERED [${pos.strategyId}] (${pos.strikeRole} ${pos.tradingSymbol} LTP ₹${tick.ltp.toFixed(2)} ≤ SL ₹${activeSl.toFixed(2)})`,
+            label: `OPTION_${exitKind}_TRIGGERED [${pos.strategyId} · Acct ${posSlot}] (${pos.strikeRole} ${pos.tradingSymbol} LTP ₹${tick.ltp.toFixed(2)} ≤ SL ₹${activeSl.toFixed(2)})`,
             immediate: true,
           });
         }
@@ -509,13 +548,14 @@ export class StrategyEngine {
         });
         if (tgtExit) {
           if (pos.strikeRole === 'ATM') {
-            // ATM rule: if ATM hits Target (+100% Squeeze / +200% NIFTY) first, immediately exit ATM + all remaining open sibling strikes in THIS strategy ONLY
+            // ATM rule: if ATM hits Target (+100% Squeeze / +200% NIFTY) first, immediately exit ATM + all remaining open sibling strikes in THIS (strategyId, accountSlot) ONLY
             await this.executeAtomicStrategyExit(
               {
                 ...tgtExit,
-                label: `ATM_TARGET_CASCADE [${pos.strategyId}] (${pos.tradingSymbol} ${tgtExit.label})`,
+                label: `ATM_TARGET_CASCADE [${pos.strategyId} · Acct ${posSlot}] (${pos.tradingSymbol} ${tgtExit.label})`,
               },
-              pos.strategyId as ManagedStrategyId
+              pos.strategyId as ManagedStrategyId,
+              posSlot
             );
           } else {
             // Non-ATM rule: ONLY this non-ATM strike exits; ATM and all other strikes remain completely unaffected
@@ -557,23 +597,20 @@ export class StrategyEngine {
           }
           pos.activeSlPrice = ratchet.newSl.toFixed(4) as unknown as typeof pos.activeSlPrice;
 
-          if (pos.strategyId === 'SENSEX_EXPIRY' || pos.strategyId === 'NIFTY_INTRADAY') {
-            const active = await this.dedicatedBackends?.[pos.strategyId]?.auth.getActiveSession();
-            if (!active) continue;
-          }
           await posExecEngine.ratchetExchangeSl({
             position: pos,
             newExactSl: ratchet.newSl,
             isBreakeven: ratchet.isBreakeven,
           });
 
-          // ATM rule: if ATM hits Breakeven first, immediately apply Breakeven to all other open sibling strikes in THIS strategy ONLY
+          // ATM rule: if ATM hits Breakeven first, immediately apply Breakeven to all other open sibling strikes in THIS (strategyId, accountSlot) ONLY
           // (Non-ATM hitting Breakeven first NEVER affects ATM or other strikes.)
           if (ratchet.isBreakeven && pos.strikeRole === 'ATM') {
             const openSiblings = await prisma.position.findMany({
               where: {
                 status: 'OPEN',
                 strategyId: pos.strategyId,
+                accountSlot: posSlot,
                 id: { not: pos.id },
                 breakevenActivated: false,
               },
@@ -591,13 +628,13 @@ export class StrategyEngine {
                 });
                 await executionLogger.risk(
                   'ATM_BREAKEVEN_CASCADE',
-                  `[${pos.strategyId}] ATM breakeven cascaded to ${sib.strikeRole} ${sib.tradingSymbol}: SL moved to own entry ₹${sibEntry.toFixed(2)}.`
+                  `[${pos.strategyId} · Acct ${posSlot}] ATM breakeven cascaded to ${sib.strikeRole} ${sib.tradingSymbol}: SL moved to own entry ₹${sibEntry.toFixed(2)}.`
                 );
               } else {
                 // Sibling is already at or below its own entry price when ATM hit breakeven -> exit sibling at live price
                 await this.executeAtomicPositionExit(sib.id, {
                   reason: 'SL',
-                  label: `ATM_BREAKEVEN_CASCADE_LIVE_EXIT [${pos.strategyId}] (${sib.tradingSymbol} LTP ₹${sibLtp.toFixed(2)} ≤ own entry ₹${sibEntry.toFixed(2)})`,
+                  label: `ATM_BREAKEVEN_CASCADE_LIVE_EXIT [${pos.strategyId} · Acct ${posSlot}] (${sib.tradingSymbol} LTP ₹${sibLtp.toFixed(2)} ≤ own entry ₹${sibEntry.toFixed(2)})`,
                   immediate: true,
                 });
               }
@@ -662,31 +699,16 @@ export class StrategyEngine {
         return;
       }
 
-      // Guard: Enforce max 1 trade per day PER STRATEGY even across restarts
-      const existingOrdersToday = await prisma.orderSlice.count({
-        where: {
-          sessionId: session.id,
-          strategyId,
-          purpose: 'ENTRY',
-          status: { notIn: ['REJECTED', 'FAILED', 'CANCELLED'] },
-        },
-      });
-      if (existingOrdersToday > 0) {
-        await executionLogger.risk(
-          'MAX_TRADES_GUARD',
-          `[${meta.shortName}] Blocked duplicate entry ${signal.signalId}: 1 trade already taken today.`
+      const accountBackends = this.getAccountBackendsForStrategy(strategyId);
+      if (accountBackends.length === 0) {
+        await executionLogger.error(
+          'STRATEGY_EXECUTION',
+          `[${meta.shortName}] No Zebu accounts configured for ${strategyId}.`
         );
         return;
       }
 
-      // Strictly verify & use THIS strategy's own Zebu session (NEVER falls back to main website account!)
-      const orderBroker = await this.getAuthorizedOrderBroker(strategyId);
-      const execEngine = this.getExecutionEngineForStrategy(strategyId);
-
-      // Always read live Zebu available margin from THIS strategy's dedicated account (ZERO hardcoded capital)
-      const limits = await orderBroker.getLimits();
-      const availableBalance = limits.availableMargin;
-
+      // Resolve contracts ONCE for the master signal — NEVER substitutes another strike or expiry
       const strikeCount = stratCfg.strikeCount as StrikeCount;
       const atmStrike = computeAtmStrike(signal.triggerPrice, meta.strikeStep);
       const slots = buildStrikePattern({
@@ -696,7 +718,6 @@ export class StrategyEngine {
         strikeCount,
       });
 
-      // Strict contract resolution — NEVER substitutes another strike or expiry
       let quotes: StrikeQuoteInput[];
       try {
         quotes = await this.resolveStrikeQuotes(
@@ -723,68 +744,134 @@ export class StrategyEngine {
         return;
       }
 
-      const plan = calculateCapitalAllocation({
-        availableBalance,
-        capitalPercent: d(stratCfg.capitalPercent),
-        allocationMode: stratCfg.allocationMode,
-        fixedLots: stratCfg.fixedLots,
-        multiStrikeEnabled: strikeCount > 1,
-        strikeCount,
-        optionType: signal.direction,
-        entryBufferPercent: d(config.entryBufferPercent),
-        quotes,
-      });
+      // Distribute the single strategy signal to ALL configured Zebu accounts (1..4) IN PARALLEL!
+      // Each account independently verifies its own session, reads its own live margin, calculates
+      // its own quantity using the exact existing sizing rules, and executes via its own ExecutionEngine.
+      // Failure or disconnect in one account NEVER blocks or corrupts the other accounts.
+      let totalAllocatedCapital = d(0);
+      let totalExecutableCapital = d(0);
+      let totalStartingCapital = d(0);
+      const allCreatedPositions: Position[] = [];
+      let anyAccountExecuted = false;
+      let anyAccountAuthorized = false;
 
-      if (!plan.allAffordable) {
-        const reasons = plan.legs
-          .filter((l) => !l.affordable)
-          .map((l) => `${l.role}: ${l.rejectionReason}`)
-          .join('; ');
-        if (strategyId === 'SENSEX_SQUEEZE') {
-          await prisma.tradingSession.update({
-            where: { id: session.id },
-            data: {
-              dayStatus: 'BLOCKED',
-              strategyStatus: 'DAY_COMPLETED',
-              notes: `Allocation blocked: ${reasons}`,
-            },
-          });
-        }
-        strat.markDayCompleted?.(`Allocation skipped: ${reasons}`);
-        await executionLogger.risk('ALLOCATION_BLOCKED', `[${meta.shortName}] Entry skipped: ${reasons}`);
-        this.onStateChanged?.();
+      await Promise.allSettled(
+        accountBackends.map(async (acct) => {
+          const acctTag = `[${meta.shortName} · Acct ${acct.accountSlot}]`;
+          try {
+            // 1. Per-account duplicate / 1-trade-per-day guard
+            const existingForAccount = await prisma.orderSlice.count({
+              where: {
+                sessionId: session.id,
+                strategyId,
+                accountSlot: acct.accountSlot,
+                purpose: 'ENTRY',
+                status: { notIn: ['REJECTED', 'FAILED', 'CANCELLED'] },
+              },
+            });
+            if (existingForAccount > 0) {
+              await executionLogger.risk(
+                'MAX_TRADES_GUARD',
+                `${acctTag} Blocked duplicate entry ${signal.signalId}: 1 trade already taken today.`
+              );
+              return;
+            }
+
+            // 2. Verify THIS account's own Zebu session (never falls back to another account)
+            const authResolved = await this.resolveAuthorizedBackend(strategyId, acct);
+            if (!authResolved) {
+              return;
+            }
+            anyAccountAuthorized = true;
+
+            // 3. Read THIS account's own live Zebu available margin
+            const limits = await authResolved.broker.getLimits();
+            const availableBalance = limits.availableMargin;
+
+            // 4. Calculate THIS account's own quantity using the exact existing sizing rules (never divides by 4)
+            const plan = calculateCapitalAllocation({
+              availableBalance,
+              capitalPercent: d(stratCfg.capitalPercent),
+              allocationMode: stratCfg.allocationMode,
+              fixedLots: stratCfg.fixedLots,
+              multiStrikeEnabled: strikeCount > 1,
+              strikeCount,
+              optionType: signal.direction,
+              entryBufferPercent: d(config.entryBufferPercent),
+              quotes,
+            });
+
+            if (!plan.allAffordable) {
+              const reasons = plan.legs
+                .filter((l) => !l.affordable)
+                .map((l) => `${l.role}: ${l.rejectionReason}`)
+                .join('; ');
+              await executionLogger.risk(
+                'ALLOCATION_BLOCKED',
+                `${acctTag} Entry skipped: ${reasons}`
+              );
+              return;
+            }
+
+            totalStartingCapital = totalStartingCapital.plus(availableBalance);
+            totalAllocatedCapital = totalAllocatedCapital.plus(plan.availableTradeCapital);
+            totalExecutableCapital = totalExecutableCapital.plus(plan.totalExecutableCapital);
+
+            // 5. Execute entry concurrently through THIS account's own ExecutionEngine
+            const result = await acct.executionEngine.executeMultiStrikeEntry({
+              strategyId,
+              accountSlot: acct.accountSlot,
+              brokerClientId: authResolved.clientId,
+              sessionId: session.id,
+              signalId: signal.signalId,
+              legs: plan.legs,
+              computeInitialSl: (avgEntry) => strat.computeInitialSl(avgEntry),
+            });
+
+            if (result.submittedSlices > 0 || result.positionsCreated.length > 0) {
+              anyAccountExecuted = true;
+            }
+            allCreatedPositions.push(...result.positionsCreated);
+          } catch (acctErr) {
+            await executionLogger.error(
+              'STRATEGY_EXECUTION',
+              `${acctTag} Parallel entry failed (other accounts unaffected): ${acctErr instanceof Error ? acctErr.message : String(acctErr)}`
+            );
+          }
+        })
+      );
+
+      if (!anyAccountAuthorized) {
+        await executionLogger.error(
+          'STRATEGY_EXECUTION',
+          `[${meta.shortName}] Entry skipped for ${signal.signalId}: no connected Zebu account available.`
+        );
         return;
       }
 
-      if (strategyId === 'SENSEX_SQUEEZE') {
+      if (strategyId === 'SENSEX_SQUEEZE' && anyAccountExecuted) {
         await prisma.tradingSession.update({
           where: { id: session.id },
           data: {
             startingCapital: d(session.startingCapital).gt(0)
               ? session.startingCapital
-              : availableBalance.toFixed(4),
+              : totalStartingCapital.toFixed(4),
             allocationMode: stratCfg.allocationMode,
-            allocatedCapital: plan.availableTradeCapital.toFixed(4),
-            usedCapital: plan.totalExecutableCapital.toFixed(4),
+            allocatedCapital: totalAllocatedCapital.toFixed(4),
+            usedCapital: totalExecutableCapital.toFixed(4),
             strategyStatus: 'POSITION_OPEN',
             signalSummary: `${signal.direction} @ ${signal.triggerPrice.toFixed(2)} (${signal.reason})`,
           },
         });
       }
 
-      const result = await execEngine.executeMultiStrikeEntry({
-        strategyId,
-        sessionId: session.id,
-        signalId: signal.signalId,
-        legs: plan.legs,
-        computeInitialSl: (avgEntry) => strat.computeInitialSl(avgEntry),
-      });
-
-      if (result.positionsCreated.length > 0) {
+      if (allCreatedPositions.length > 0) {
         strat.setLifecycleState?.('POSITION_OPEN');
-        this.wsClient.subscribe(
-          result.positionsCreated.map((p) => ({ exchange: p.exchange, token: p.token }))
-        );
+        const uniqueTokens = new Map<string, { exchange: string; token: string }>();
+        for (const p of allCreatedPositions) {
+          uniqueTokens.set(`${p.exchange}|${p.token}`, { exchange: p.exchange, token: p.token });
+        }
+        this.wsClient.subscribe(Array.from(uniqueTokens.values()));
       }
 
       await this.refreshOpenPositionsCache();
@@ -887,6 +974,7 @@ export class StrategyEngine {
 
   private async exitPositionWithRetry(params: {
     strategyId: string;
+    accountSlot?: number;
     positionId: string;
     tradingSymbol: string;
     purpose: 'TIME_EXIT' | 'STRATEGY_EXIT' | 'EMERGENCY_EXIT';
@@ -894,8 +982,21 @@ export class StrategyEngine {
     maxAttempts?: number;
   }): Promise<void> {
     const maxAttempts = params.maxAttempts ?? 3;
-    const execEngine = this.getExecutionEngineForStrategy(params.strategyId);
-    if (params.strategyId === 'SENSEX_EXPIRY' || params.strategyId === 'NIFTY_INTRADAY') {
+    const accountSlot = (params.accountSlot ?? 1) as AccountSlot;
+    const execEngine = this.getExecutionEngineForStrategy(params.strategyId, accountSlot);
+    const sid = params.strategyId as ManagedStrategyId;
+    const multiBackend = this.multiAccountBackends?.[sid]?.find((b) => b.accountSlot === accountSlot);
+    if (multiBackend?.auth) {
+      const active = await multiBackend.auth.getActiveSession();
+      if (!active) {
+        throw new Error(
+          `Cannot exit ${params.tradingSymbol}: Zebu Account ${accountSlot} for ${params.strategyId} is disconnected.`
+        );
+      }
+    } else if (
+      accountSlot === 1 &&
+      (params.strategyId === 'SENSEX_EXPIRY' || params.strategyId === 'NIFTY_INTRADAY')
+    ) {
       const active = await this.dedicatedBackends?.[params.strategyId]?.auth.getActiveSession();
       if (!active) {
         throw new Error(
@@ -920,7 +1021,7 @@ export class StrategyEngine {
           if (attempt < maxAttempts) {
             await executionLogger.warn(
               'STRATEGY_EXIT_RETRY',
-              `Retrying exit (${attempt}/${maxAttempts}) for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`
+              `Retrying exit (${attempt}/${maxAttempts}) for ${params.tradingSymbol} [Acct ${accountSlot}]: ${err instanceof Error ? err.message : String(err)}`
             );
             await new Promise((r) => setTimeout(r, 1_000));
           }
@@ -931,16 +1032,18 @@ export class StrategyEngine {
   }
 
   /**
-   * Atomic exit for all open positions (ISL or TIME exit) — prevents duplicate sell orders
-   * if multiple conditions trigger simultaneously.
+   * Atomic parallel exit for open positions (ISL, TIME exit, or ATM SL/Target cascade).
+   * - If `accountSlot` is provided: exits ONLY open legs inside that specific `(strategyId, accountSlot)`.
+   * - If `accountSlot` is omitted: exits ALL accounts (1..4) of `strategyId` IN PARALLEL independently!
+   * - If `strategyId` is omitted: exits ALL 3 strategies × ALL 4 accounts IN PARALLEL!
    */
   async executeAtomicStrategyExit(
     instruction: StrategyExitInstruction,
-    strategyId?: ManagedStrategyId
+    strategyId?: ManagedStrategyId,
+    accountSlot?: AccountSlot
   ): Promise<void> {
-    // If no specific strategyId is given (e.g. 15:15 TIME exit), run all 3 strategies in parallel independently!
     if (!strategyId) {
-      await Promise.all(
+      await Promise.allSettled(
         (['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const).map((sid) =>
           this.executeAtomicStrategyExit(instruction, sid)
         )
@@ -948,11 +1051,38 @@ export class StrategyEngine {
       return;
     }
 
-    if (this.exitingStrategies.has(strategyId)) return;
-    this.exitingStrategies.add(strategyId);
-    try {
+    // Fan out across all open account slots of this strategy in parallel when no single slot is specified
+    if (accountSlot === undefined) {
       const openPositions = await prisma.position.findMany({
         where: { status: 'OPEN', strategyId },
+        select: { accountSlot: true },
+      });
+      const distinctSlots = Array.from(
+        new Set(openPositions.map((p) => (p.accountSlot ?? 1) as AccountSlot))
+      );
+      if (distinctSlots.length === 0) return;
+
+      await Promise.allSettled(
+        distinctSlots.map((slot) => this.executeAtomicStrategyExit(instruction, strategyId, slot))
+      );
+
+      const remainingAny = await prisma.position.count({
+        where: { status: 'OPEN', strategyId },
+      });
+      if (remainingAny === 0) {
+        this.getStrategy(strategyId).markDayCompleted?.(`Day completed via ${instruction.reason}`);
+      }
+      await this.refreshOpenPositionsCache();
+      this.onStateChanged?.();
+      return;
+    }
+
+    const lockKey = `${strategyId}:${accountSlot}`;
+    if (this.exitingStrategies.has(lockKey)) return;
+    this.exitingStrategies.add(lockKey);
+    try {
+      const openPositions = await prisma.position.findMany({
+        where: { status: 'OPEN', strategyId, accountSlot },
       });
       if (openPositions.length === 0) return;
 
@@ -960,6 +1090,7 @@ export class StrategyEngine {
       for (const pos of openPositions) {
         await this.exitPositionWithRetry({
           strategyId: pos.strategyId,
+          accountSlot: pos.accountSlot ?? 1,
           positionId: pos.id,
           tradingSymbol: pos.tradingSymbol,
           purpose,
@@ -967,22 +1098,27 @@ export class StrategyEngine {
         });
       }
 
-      this.getStrategy(strategyId).markDayCompleted?.(`Day completed via ${instruction.reason}`);
+      const remainingForStrat = await prisma.position.count({
+        where: { status: 'OPEN', strategyId },
+      });
+      if (remainingForStrat === 0) {
+        this.getStrategy(strategyId).markDayCompleted?.(`Day completed via ${instruction.reason}`);
+      }
       await this.refreshOpenPositionsCache();
       this.onStateChanged?.();
     } catch (err) {
       await executionLogger.error(
         'STRATEGY_EXIT',
-        `[${strategyId}] Strategy exit (${instruction.reason}) error: ${err instanceof Error ? err.message : String(err)}`
+        `[${strategyId} · Acct ${accountSlot}] Strategy exit (${instruction.reason}) error: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
-      this.exitingStrategies.delete(strategyId);
+      this.exitingStrategies.delete(lockKey);
     }
   }
 
   /**
    * Atomic single-position exit (e.g., Target or Backup SL reached on an individual leg).
-   * Scoped strictly to THAT position's strategyId so other strategies/accounts are NEVER blocked!
+   * Scoped strictly to THAT position's `(strategyId, accountSlot)` so other accounts & strategies are NEVER blocked!
    */
   async executeAtomicPositionExit(
     positionId: string,
@@ -991,11 +1127,14 @@ export class StrategyEngine {
     const pos = await prisma.position.findUnique({ where: { id: positionId } });
     if (!pos) return;
     const stratKey = pos.strategyId || 'SENSEX_SQUEEZE';
-    if (this.exitingStrategies.has(stratKey)) return;
-    this.exitingStrategies.add(stratKey);
+    const posSlot = (pos.accountSlot ?? 1) as AccountSlot;
+    const lockKey = `${stratKey}:${posSlot}`;
+    if (this.exitingStrategies.has(lockKey)) return;
+    this.exitingStrategies.add(lockKey);
     try {
       await this.exitPositionWithRetry({
         strategyId: stratKey,
+        accountSlot: posSlot,
         positionId,
         tradingSymbol: pos.tradingSymbol,
         purpose: 'STRATEGY_EXIT',
@@ -1015,10 +1154,10 @@ export class StrategyEngine {
     } catch (err) {
       await executionLogger.error(
         'TARGET_EXIT',
-        `[${stratKey}] Position exit error: ${err instanceof Error ? err.message : String(err)}`
+        `[${stratKey} · Acct ${posSlot}] Position exit error: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
-      this.exitingStrategies.delete(stratKey);
+      this.exitingStrategies.delete(lockKey);
     }
   }
 
@@ -1033,17 +1172,38 @@ export class StrategyEngine {
       where: { status: { in: ['OPEN', 'CLOSING'] } },
     });
 
-    let closedCount = 0;
+    // Group by (strategyId, accountSlot) so all 4 accounts across all strategies square off IN PARALLEL!
+    const grouped = new Map<string, Position[]>();
     for (const pos of openPositions) {
-      await this.exitPositionWithRetry({
-        strategyId: pos.strategyId,
-        positionId: pos.id,
-        tradingSymbol: pos.tradingSymbol,
-        purpose: 'EMERGENCY_EXIT',
-        reason: 'EMERGENCY_STOP_TRIGGERED',
-      });
-      closedCount += 1;
+      const key = `${pos.strategyId}:${pos.accountSlot ?? 1}`;
+      const list = grouped.get(key) ?? [];
+      list.push(pos);
+      grouped.set(key, list);
     }
+
+    let closedCount = 0;
+    await Promise.allSettled(
+      Array.from(grouped.values()).map(async (group) => {
+        for (const pos of group) {
+          try {
+            await this.exitPositionWithRetry({
+              strategyId: pos.strategyId,
+              accountSlot: pos.accountSlot ?? 1,
+              positionId: pos.id,
+              tradingSymbol: pos.tradingSymbol,
+              purpose: 'EMERGENCY_EXIT',
+              reason: 'EMERGENCY_STOP_TRIGGERED',
+            });
+            closedCount += 1;
+          } catch (err) {
+            await executionLogger.error(
+              'EMERGENCY_STOP',
+              `[${pos.strategyId} · Acct ${pos.accountSlot ?? 1}] Emergency exit failed for ${pos.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      })
+    );
 
     this.strategy.setLifecycleState?.('STOPPED');
     this.invalidateConfigCache();

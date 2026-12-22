@@ -159,6 +159,7 @@ export interface CandleBar {
 
 export interface IBrokerClient {
   isAuthenticated?(): boolean;
+  getSession?(): ZebuSessionBundle | null;
   getTimePriceSeries?(params: {
     exchange: string;
     token: string;

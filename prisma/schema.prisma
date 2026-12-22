@@ -173,6 +173,8 @@ model TradingSession {
 model Position {
   id                    String         @id @default(cuid())
   strategyId            String         @default("SENSEX_SQUEEZE")
+  accountSlot           Int            @default(1)
+  brokerClientId        String?
   sessionId             String
   session               TradingSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
   tradingDate           String
@@ -215,12 +217,15 @@ model Position {
 
   @@index([tradingDate, status])
   @@index([strategyId, tradingDate, status])
+  @@index([strategyId, accountSlot, tradingDate, status])
   @@index([exchange, token, status])
 }
 
 model OrderSlice {
   id              String          @id @default(cuid())
   strategyId      String          @default("SENSEX_SQUEEZE")
+  accountSlot     Int             @default(1)
+  brokerClientId  String?
   idempotencyKey  String          @unique
   sessionId       String?
   session         TradingSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
@@ -246,6 +251,7 @@ model OrderSlice {
   updatedAt       DateTime        @updatedAt
 
   @@index([status, purpose])
+  @@index([strategyId, accountSlot, status, purpose])
   @@index([brokerOrderId])
   @@index([positionId, purpose])
 }
@@ -253,6 +259,8 @@ model OrderSlice {
 model TradeRecord {
   id              String         @id @default(cuid())
   strategyId      String         @default("SENSEX_SQUEEZE")
+  accountSlot     Int            @default(1)
+  brokerClientId  String?
   sessionId       String
   session         TradingSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
   positionId      String?
@@ -285,6 +293,7 @@ model TradeRecord {
   createdAt       DateTime       @default(now())
 
   @@index([tradingDate])
+  @@index([strategyId, accountSlot, tradingDate])
 }
 
 model Candle {

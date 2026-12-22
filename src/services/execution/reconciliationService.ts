@@ -37,11 +37,13 @@ export class ReconciliationService {
   private onReconciled?: () => void;
   private onAtmBrokerSlTriggered?: (
     strategyId: string,
+    accountSlot: number,
     exitKind: 'SL_HIT' | 'BREAKEVEN_EXIT',
     atmSymbol: string
   ) => void | Promise<void>;
 
   private readonly scopedStrategyId?: string;
+  private readonly scopedAccountSlot: number;
   private readonly ensureActiveSession?: () => Promise<boolean>;
 
   constructor(
@@ -51,15 +53,18 @@ export class ReconciliationService {
     private readonly getStrategy: (strategyId?: string) => IStrategy,
     options?: {
       strategyId?: string;
+      accountSlot?: number;
       ensureActiveSession?: () => Promise<boolean>;
       onAtmBrokerSlTriggered?: (
         strategyId: string,
+        accountSlot: number,
         exitKind: 'SL_HIT' | 'BREAKEVEN_EXIT',
         atmSymbol: string
       ) => void | Promise<void>;
     }
   ) {
     this.scopedStrategyId = options?.strategyId;
+    this.scopedAccountSlot = options?.accountSlot ?? 1;
     this.ensureActiveSession = options?.ensureActiveSession;
     this.onAtmBrokerSlTriggered = options?.onAtmBrokerSlTriggered;
   }
@@ -71,6 +76,7 @@ export class ReconciliationService {
   setOnAtmBrokerSlTriggered(
     cb: (
       strategyId: string,
+      accountSlot: number,
       exitKind: 'SL_HIT' | 'BREAKEVEN_EXIT',
       atmSymbol: string
     ) => void | Promise<void>
@@ -94,7 +100,9 @@ export class ReconciliationService {
   }
 
   private async tickLoop(): Promise<void> {
-    const strategyWhere = this.scopedStrategyId ? { strategyId: this.scopedStrategyId } : {};
+    const strategyWhere = this.scopedStrategyId
+        ? { strategyId: this.scopedStrategyId, accountSlot: this.scopedAccountSlot }
+        : {};
     const [pendingEntryCount, openPositionCount] = await Promise.all([
       prisma.orderSlice.count({
         where: {
@@ -149,7 +157,9 @@ export class ReconciliationService {
         if (!ok) return emptySummary;
       }
 
-      const strategyWhere = this.scopedStrategyId ? { strategyId: this.scopedStrategyId } : {};
+      const strategyWhere = this.scopedStrategyId
+        ? { strategyId: this.scopedStrategyId, accountSlot: this.scopedAccountSlot }
+        : {};
       const closingCount = await prisma.position.count({ where: { ...strategyWhere, status: 'CLOSING' } });
       if (closingCount > 0) {
         return emptySummary;
@@ -275,6 +285,8 @@ export class ReconciliationService {
           position = await prisma.position.create({
             data: {
               strategyId: sliceStrategyId,
+              accountSlot: this.scopedAccountSlot,
+              brokerClientId: firstSlice.brokerClientId ?? this.broker.getSession?.()?.uid ?? null,
               sessionId,
               tradingDate,
               exchange: firstSlice.exchange,
@@ -422,6 +434,13 @@ export class ReconciliationService {
             `Verified broker-side close for ${pos.tradingSymbol} @ ₹${exitPrice.toFixed(2)} (${exitReason}, PositionBook netqty=0).`
           );
 
+          const remainingForAccount = await prisma.position.count({
+            where: {
+              status: 'OPEN',
+              strategyId: pos.strategyId,
+              accountSlot: pos.accountSlot ?? 1,
+            },
+          });
           const remainingForStrategy = await prisma.position.count({
             where: { status: 'OPEN', strategyId: pos.strategyId },
           });
@@ -429,11 +448,17 @@ export class ReconciliationService {
             this.getStrategy(pos.strategyId).markDayCompleted?.(
               `Day completed via ${exitReason}`
             );
-          } else if (pos.strikeRole === 'ATM' && filledSlOrderExists) {
-            // ATM rule: cascade ONLY when ATM closed via an actual exchange SL / Breakeven SL fill.
-            // If the user exited ATM manually on MYNT or another website, NEVER interfere with remaining strikes!
+          }
+          if (remainingForAccount > 0 && pos.strikeRole === 'ATM' && filledSlOrderExists) {
+            // ATM rule: cascade ONLY within THIS (strategyId, accountSlot) when ATM closed via an actual exchange SL / Breakeven SL fill.
+            // Other accounts (1..4) and manual exits on MYNT remain completely unaffected!
             const exitKind = pos.breakevenActivated ? 'BREAKEVEN_EXIT' : 'SL_HIT';
-            void this.onAtmBrokerSlTriggered?.(pos.strategyId, exitKind, pos.tradingSymbol);
+            void this.onAtmBrokerSlTriggered?.(
+              pos.strategyId,
+              pos.accountSlot ?? 1,
+              exitKind,
+              pos.tradingSymbol
+            );
           }
         }
       }

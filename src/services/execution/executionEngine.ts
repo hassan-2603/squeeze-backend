@@ -156,6 +156,8 @@ export class ExecutionEngine {
    */
   async executeMultiStrikeEntry(params: {
     strategyId?: string;
+    accountSlot?: number;
+    brokerClientId?: string | null;
     sessionId: string;
     signalId: string;
     legs: StrikeAllocationLeg[];
@@ -176,6 +178,8 @@ export class ExecutionEngine {
 
   private async executeMultiStrikeEntryInternal(params: {
     strategyId?: string;
+    accountSlot?: number;
+    brokerClientId?: string | null;
     sessionId: string;
     signalId: string;
     legs: StrikeAllocationLeg[];
@@ -187,6 +191,8 @@ export class ExecutionEngine {
     productType?: string;
   }): Promise<EntryExecutionResult> {
     const strategyId = params.strategyId ?? 'SENSEX_SQUEEZE';
+    const accountSlot = params.accountSlot ?? 1;
+    const brokerClientId = params.brokerClientId ?? this.broker.getSession?.()?.uid ?? null;
     const productType = params.productType ?? 'M';
     const tradingDate = getIstDateString();
     let submittedSlices = 0;
@@ -225,7 +231,10 @@ export class ExecutionEngine {
         lotSize: leg.lotSize,
         freezeQty: leg.freezeQty,
         exchange: leg.exchange,
-        baseIdempotencyKey: `ENTRY:${params.signalId}:${leg.token}`,
+        baseIdempotencyKey:
+          accountSlot === 1
+            ? `ENTRY:${params.signalId}:${leg.token}`
+            : `ENTRY:${params.signalId}:acct${accountSlot}:${leg.token}`,
       });
 
       const orderIds: string[] = [];
@@ -242,6 +251,8 @@ export class ExecutionEngine {
         const sliceRow = await prisma.orderSlice.create({
           data: {
             strategyId,
+            accountSlot,
+            brokerClientId,
             idempotencyKey: slice.idempotencyKey,
             sessionId: params.sessionId,
             mode: 'LIVE',
@@ -391,6 +402,8 @@ export class ExecutionEngine {
       const position = await prisma.position.create({
         data: {
           strategyId,
+          accountSlot,
+          brokerClientId,
           sessionId: params.sessionId,
           tradingDate,
           exchange: leg.exchange,
@@ -529,6 +542,8 @@ export class ExecutionEngine {
       const row = await prisma.orderSlice.create({
         data: {
           strategyId: position.strategyId,
+          accountSlot: position.accountSlot ?? 1,
+          brokerClientId: position.brokerClientId ?? this.broker.getSession?.()?.uid ?? null,
           idempotencyKey: slice.idempotencyKey,
           sessionId: position.sessionId,
           positionId: position.id,
@@ -896,6 +911,8 @@ export class ExecutionEngine {
       const row = await prisma.orderSlice.create({
         data: {
           strategyId: position.strategyId,
+          accountSlot: position.accountSlot ?? 1,
+          brokerClientId: position.brokerClientId ?? this.broker.getSession?.()?.uid ?? null,
           idempotencyKey: slice.idempotencyKey,
           sessionId: position.sessionId,
           positionId: position.id,
@@ -1134,6 +1151,8 @@ export class ExecutionEngine {
       await tx.tradeRecord.create({
         data: {
           strategyId: position.strategyId,
+          accountSlot: position.accountSlot ?? 1,
+          brokerClientId: position.brokerClientId ?? this.broker.getSession?.()?.uid ?? null,
           sessionId: position.sessionId,
           positionId: position.id,
           tradingDate: position.tradingDate,

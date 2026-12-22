@@ -14,14 +14,48 @@ import { executionLogger } from '../logging/executionLogger.js';
 import { extractStrategyConfigs } from '../strategy/strategyConfigHelper.js';
 
 export type DedicatedStrategyId = 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY';
+export type MultiAccountStrategyId = 'SENSEX_SQUEEZE' | 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY';
+export type AccountSlot = 1 | 2 | 3 | 4;
+export const ACCOUNT_SLOTS: readonly AccountSlot[] = [1, 2, 3, 4];
 
 export const DEDICATED_BROKER_NAMES: Record<DedicatedStrategyId, string> = {
   SENSEX_EXPIRY: 'zebu_strategy_sensex_expiry',
   NIFTY_INTRADAY: 'zebu_strategy_nifty_intraday',
 };
 
+/**
+ * Returns the unique `broker_accounts.brokerName` key for a given (strategyId, accountSlot).
+ * Preserves 100% backward compatibility with all existing Slot 1 rows:
+ * - SENSEX_SQUEEZE slot 1 -> 'Zebu MYNT' (main account)
+ * - SENSEX_EXPIRY  slot 1 -> 'zebu_strategy_sensex_expiry'
+ * - NIFTY_INTRADAY slot 1 -> 'zebu_strategy_nifty_intraday'
+ * - Slots 2, 3, 4         -> '<base>_2', '<base>_3', '<base>_4'
+ */
+export function getStrategyAccountBrokerName(
+  strategyId: MultiAccountStrategyId,
+  slot: AccountSlot
+): string {
+  if (strategyId === 'SENSEX_SQUEEZE' && slot === 1) {
+    return 'Zebu MYNT';
+  }
+  const base =
+    strategyId === 'SENSEX_SQUEEZE'
+      ? 'zebu_strategy_sensex_squeeze'
+      : strategyId === 'SENSEX_EXPIRY'
+        ? 'zebu_strategy_sensex_expiry'
+        : 'zebu_strategy_nifty_intraday';
+  return slot === 1 ? base : `${base}_${slot}`;
+}
+
+export function parseAccountSlot(raw: unknown): AccountSlot | null {
+  const n = Number(raw);
+  if (n === 1 || n === 2 || n === 3 || n === 4) return n;
+  return null;
+}
+
 export interface DedicatedBrokerStatusDto {
-  strategyId: DedicatedStrategyId;
+  strategyId: MultiAccountStrategyId;
+  accountSlot: AccountSlot;
   broker_name: string;
   broker_connected: boolean;
   broker_user_id_masked: string | null;
@@ -30,22 +64,32 @@ export interface DedicatedBrokerStatusDto {
 }
 
 /**
- * Completely isolated Zebu MYNT QuickAuth session manager for a single strategy
- * (`SENSEX_EXPIRY` or `NIFTY_INTRADAY`).
+ * Completely isolated Zebu MYNT QuickAuth session manager for a single (strategyId, accountSlot).
  *
- * - Owns its own ZebuMyntClient instance and its own `broker_accounts` row keyed by unique `brokerName`.
- * - NEVER reads or falls back to the main website Zebu account (`brokerName = 'Zebu MYNT'`).
+ * - Owns its own ZebuMyntClient instance (with its own <10 orders/sec FIFO rate limiter)
+ *   and its own `broker_accounts` row keyed by unique `brokerName`.
+ * - NEVER reads or falls back to any other slot or to the main website Zebu account.
  * - Auto-expires at 06:00 AM IST (normalized to UTC).
- * - On disconnect, disables this strategy's automation WITHOUT closing any open positions on Zebu.
+ * - On disconnect, disables the strategy ONLY if no other slots for that strategy remain connected,
+ *   and NEVER closes any open positions on Zebu.
  */
 export class StrategyBrokerAuthService {
   public readonly brokerName: string;
+  public readonly accountSlot: AccountSlot;
   private readonly client: ZebuMyntClient;
+  private readonly hasOtherConnectedSlots?: () => Promise<boolean>;
 
-  constructor(public readonly strategyId: DedicatedStrategyId, client?: ZebuMyntClient) {
-    this.brokerName = DEDICATED_BROKER_NAMES[strategyId];
+  constructor(
+    public readonly strategyId: MultiAccountStrategyId,
+    client?: ZebuMyntClient,
+    accountSlot: AccountSlot = 1,
+    options?: { hasOtherConnectedSlots?: () => Promise<boolean> }
+  ) {
+    this.accountSlot = accountSlot;
+    this.brokerName = getStrategyAccountBrokerName(strategyId, accountSlot);
+    this.hasOtherConnectedSlots = options?.hasOtherConnectedSlots;
     // Each dedicated Zebu account gets its OWN strict <10 orders/sec FIFO rate limiter
-    // so orders on one account NEVER queue behind or delay another strategy's account.
+    // so orders on one account NEVER queue behind or delay another account.
     this.client = client ?? new ZebuMyntClient({ rateLimiter: new GlobalOrderRateLimiter() });
   }
 
@@ -107,6 +151,7 @@ export class StrategyBrokerAuthService {
 
     return {
       strategyId: this.strategyId,
+      accountSlot: this.accountSlot,
       broker_name: this.brokerName,
       broker_connected: connected,
       broker_user_id_masked: connected && account ? maskSecret(account.clientId) : null,
@@ -323,22 +368,28 @@ export class StrategyBrokerAuthService {
       });
     }
 
-    // Automatically stop this strategy's LIVE automation without closing any open positions on Zebu
-    const cfg = await prisma.tradingConfig.findUnique({ where: { id: 1 } });
-    if (cfg) {
-      const all = extractStrategyConfigs(cfg);
-      if (all[this.strategyId].enabled) {
-        all[this.strategyId] = { ...all[this.strategyId], enabled: false };
-        await prisma.tradingConfig.update({
-          where: { id: 1 },
-          data: { strategyConfigs: all as object },
-        });
+    // Automatically stop this strategy's LIVE automation ONLY if no other account slots remain connected
+    // (preserving independent execution for Accounts 1-4 when one account disconnects), without closing open positions.
+    const othersConnected = this.hasOtherConnectedSlots
+      ? await this.hasOtherConnectedSlots().catch(() => false)
+      : false;
+    if (!othersConnected && (this.strategyId === 'SENSEX_EXPIRY' || this.strategyId === 'NIFTY_INTRADAY')) {
+      const cfg = await prisma.tradingConfig.findUnique({ where: { id: 1 } });
+      if (cfg) {
+        const all = extractStrategyConfigs(cfg);
+        if (all[this.strategyId].enabled) {
+          all[this.strategyId] = { ...all[this.strategyId], enabled: false };
+          await prisma.tradingConfig.update({
+            where: { id: 1 },
+            data: { strategyConfigs: all as object },
+          });
+        }
       }
     }
 
     await executionLogger.info(
       'STRATEGY_ZEBU_AUTH',
-      `[${this.strategyId}] Dedicated Zebu MYNT account disconnected and strategy automation stopped (open broker positions untouched).`
+      `[${this.strategyId} · Acct ${this.accountSlot}] Dedicated Zebu MYNT account disconnected${othersConnected ? ' (other connected accounts continue running)' : ' and strategy automation stopped'} (open broker positions untouched).`
     );
 
     return this.getStatus();
