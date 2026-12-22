@@ -53,55 +53,26 @@ export interface TradeChargesBreakdown {
 }
 
 /**
- * Estimates Indian equity/index options statutory charges using strict Decimal arithmetic:
- * - Brokerage: flat ₹20 per executed order leg (entry + exit = ₹40 default)
- * - Exchange txn charges: ~0.03503% on total turnover (BFO/NFO options)
- * - STT: 0.1% on sell turnover
- * - SEBI charges: ₹10 per crore (0.0001%)
- * - Stamp duty: 0.003% on buy turnover
- * - GST: 18% on (brokerage + exchange txn + SEBI)
+ * Charges calculation disabled — returns 0 across all charge fields so all P&L and allocation
+ * figures reflect pure trade P&L without estimated or deducted brokerage/statutory charges.
  */
-export function calculateOptionTradeCharges(params: {
+export function calculateOptionTradeCharges(_params: {
   buyTurnover: DecimalInput;
   sellTurnover: DecimalInput;
   orderLegs?: number;
   brokeragePerOrder?: DecimalInput;
 }): TradeChargesBreakdown {
-  const buyVal = d(params.buyTurnover);
-  const sellVal = d(params.sellTurnover);
-  const totalTurnover = buyVal.plus(sellVal);
-  const legs = params.orderLegs ?? 2;
-  const brokerage = d(params.brokeragePerOrder ?? 20).mul(legs);
-
-  const exchangeTxn = totalTurnover.mul('0.0003503');
-  const sebiCharges = totalTurnover.mul('0.000001');
-  const exchangeCharges = exchangeTxn.plus(sebiCharges).toDecimalPlaces(4);
-
-  const stt = sellVal.mul('0.001');
-  const stampDuty = buyVal.mul('0.00003');
-  const gst = brokerage.plus(exchangeCharges).mul('0.18');
-  const taxes = stt.plus(stampDuty).plus(gst).toDecimalPlaces(4);
-
-  const totalCharges = brokerage.plus(exchangeCharges).plus(taxes).toDecimalPlaces(4);
-
   return {
-    brokerage: brokerage.toDecimalPlaces(4),
-    exchangeCharges,
-    taxes,
-    totalCharges,
+    brokerage: d(0),
+    exchangeCharges: d(0),
+    taxes: d(0),
+    totalCharges: d(0),
   };
 }
 
 /**
- * Conservative buy-side statutory charge & brokerage buffer to guarantee
- * entry cost + charges never exceed the configured capital cap.
+ * Buy-side charges estimation disabled — returns 0.
  */
-export function estimateEntryBuyCharges(buyTurnover: DecimalInput, slicesCount = 1): Decimal {
-  const buyVal = d(buyTurnover);
-  const brokerage = d(20).mul(Math.max(1, slicesCount));
-  const exchangeTxn = buyVal.mul('0.0003503');
-  const sebi = buyVal.mul('0.000001');
-  const stampDuty = buyVal.mul('0.00003');
-  const gst = brokerage.plus(exchangeTxn).plus(sebi).mul('0.18');
-  return brokerage.plus(exchangeTxn).plus(sebi).plus(stampDuty).plus(gst).toDecimalPlaces(4);
+export function estimateEntryBuyCharges(_buyTurnover: DecimalInput, _slicesCount = 1): Decimal {
+  return d(0);
 }

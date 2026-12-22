@@ -2,7 +2,6 @@ import { Decimal } from 'decimal.js';
 import { OrderPurpose, OrderSide, OrderStatus, OrderType, Position } from '@prisma/client';
 import { prisma } from '../../db/prisma.js';
 import {
-  calculateOptionTradeCharges,
   d,
   floorToTick,
   roundToTick,
@@ -1157,42 +1156,15 @@ export class ExecutionEngine {
             .filter((o) => o.side === OrderSide.SELL && o.status === OrderStatus.COMPLETE && o.brokerOrderId)
             .map((o) => o.brokerOrderId as string);
 
-    const executedLegCount = Math.max(2, entryOrderIds.length + Math.max(1, allExitOrderIds.length));
-    let charges = calculateOptionTradeCharges({
-      buyTurnover,
-      sellTurnover,
-      orderLegs: executedLegCount,
-    });
+    // Charges calculation disabled: record pure gross P&L with zero charges deducted.
+    const charges = {
+      brokerage: d(0),
+      exchangeCharges: d(0),
+      taxes: d(0),
+      totalCharges: d(0),
+    };
 
-    // If broker reports real intraday charges via /Limits when completely flat (no other open positions),
-    // reconcile totalCharges to Zebu MYNT's exact live net deduction (rpnl + marginused).
-    try {
-      const [limits, pb] = await Promise.all([
-        this.broker.getLimits().catch(() => null),
-        this.broker.getPositionBook().catch(() => null),
-      ]);
-      const allFlat = pb !== null && pb.every((p) => p.netqty === 0);
-      if (limits && allFlat && limits.marginused.gt(0)) {
-        const realChargesCut = grossPnl.plus(limits.marginused).toDecimalPlaces(4);
-        if (realChargesCut.gt(0)) {
-          const rawBrok = d((limits.raw?.brokerage as string | number | undefined) ?? 0);
-          const brokerage = rawBrok.gt(0) ? rawBrok.toDecimalPlaces(4) : charges.brokerage;
-          const remainingTaxAndExch = Decimal.max(0, realChargesCut.minus(brokerage));
-          const exchangeCharges = Decimal.min(charges.exchangeCharges, remainingTaxAndExch).toDecimalPlaces(4);
-          const taxes = Decimal.max(0, remainingTaxAndExch.minus(exchangeCharges)).toDecimalPlaces(4);
-          charges = {
-            brokerage,
-            exchangeCharges,
-            taxes,
-            totalCharges: realChargesCut,
-          };
-        }
-      }
-    } catch {
-      // Fall back to exact statutory estimate if /Limits is unavailable
-    }
-
-    const netPnl = grossPnl.minus(charges.totalCharges).toDecimalPlaces(4);
+    const netPnl = grossPnl.toDecimalPlaces(4);
     const exitTime = new Date();
 
     await prisma.$transaction(async (tx) => {
