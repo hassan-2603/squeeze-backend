@@ -29,7 +29,6 @@ export interface AccountExecutionBackend {
 import { executionLogger } from '../logging/executionLogger.js';
 import { IStrategy, StrategyExitInstruction, StrategySignal } from './strategyInterface.js';
 import { SensexSqueezeEverydayStrategy } from './sensexSqueezeEverydayStrategy.js';
-import { SensexExpiryIntradayStrategy } from './sensexExpiryIntradayStrategy.js';
 import { NiftyIntradayStrategy } from './niftyIntradayStrategy.js';
 import {
   extractStrategyConfigs,
@@ -39,7 +38,6 @@ import {
 
 export class StrategyEngine {
   private strategy: IStrategy;
-  private expiryStrategy: SensexExpiryIntradayStrategy;
   private niftyStrategy: NiftyIntradayStrategy;
   private clockTimer: NodeJS.Timeout | null = null;
   private processingSignals = new Set<ManagedStrategyId>();
@@ -71,7 +69,6 @@ export class StrategyEngine {
     multiAccountBackends?: Partial<Record<ManagedStrategyId, AccountExecutionBackend[]>>
   ) {
     this.strategy = strategy ?? new SensexSqueezeEverydayStrategy();
-    this.expiryStrategy = new SensexExpiryIntradayStrategy();
     this.niftyStrategy = new NiftyIntradayStrategy();
     this.dedicatedBackends = dedicatedBackends;
     this.multiAccountBackends = multiAccountBackends;
@@ -88,7 +85,7 @@ export class StrategyEngine {
     if (multi && multi.length > 0) return multi;
 
     // Backward-compatible single-account fallback (Slot 1)
-    if (strategyId === 'SENSEX_EXPIRY' || strategyId === 'NIFTY_INTRADAY') {
+    if (strategyId === 'NIFTY_INTRADAY') {
       const ded = this.dedicatedBackends?.[strategyId];
       if (!ded) return [];
       return [
@@ -114,7 +111,7 @@ export class StrategyEngine {
     const multi = this.multiAccountBackends?.[sid]?.find((b) => b.accountSlot === accountSlot);
     if (multi) return multi.executionEngine;
 
-    if (strategyId === 'SENSEX_EXPIRY' || strategyId === 'NIFTY_INTRADAY') {
+    if (strategyId === 'NIFTY_INTRADAY') {
       const dedicated = this.dedicatedBackends?.[strategyId];
       if (!dedicated) {
         throw new Error(`Dedicated execution engine is not configured for ${strategyId}.`);
@@ -160,132 +157,12 @@ export class StrategyEngine {
   }
 
   getStrategy(strategyId?: string): IStrategy {
-    if (strategyId === 'SENSEX_EXPIRY') return this.expiryStrategy;
     if (strategyId === 'NIFTY_INTRADAY') return this.niftyStrategy;
     return this.strategy;
   }
 
-  getExpiryStrategy(): SensexExpiryIntradayStrategy {
-    return this.expiryStrategy;
-  }
-
   getNiftyStrategy(): NiftyIntradayStrategy {
     return this.niftyStrategy;
-  }
-
-  /**
-   * Dynamically determines:
-   * 1. Whether today is a SENSEX weekly expiry day (via Zebu BFO instrument master).
-   * 2. Yesterday's SENSEX High & Low (from PostgreSQL Candle history, with Zebu TPSeries fallback).
-   */
-  async refreshExpiryAndPrevDayContext(): Promise<void> {
-    const today = getIstDateString();
-    const todayStartMs = parseDateToUtcMs(today);
-
-    let isExpiryDay = false;
-    let nearestExpiryDate: string | null = null;
-
-    if (this.broker.isAuthenticated?.()) {
-      try {
-        const indexTick = this.wsClient.getLatestTick('BSE', '1');
-        let refPrice = indexTick?.ltp ?? d(0);
-        if (refPrice.lte(0)) {
-          const q = await this.broker.getQuotes('BSE', '1').catch(() => null);
-          if (q?.ltp.gt(0)) refPrice = q.ltp;
-        }
-        const atm = refPrice.gt(0) ? computeAtmStrike(refPrice, 100).toFixed(0) : '83500';
-        const results = await this.broker.searchScrip('BFO', `SENSEX ${atm} CE`);
-        const validExpiries = results
-          .filter(
-            (r) =>
-              (r.displayName
-                ? r.displayName.trim().toUpperCase().startsWith('SENSEX ')
-                : r.tradingSymbol.toUpperCase().startsWith('SENSEX') &&
-                  !/^SENSEX50/i.test(r.tradingSymbol)) && r.expiryDate
-          )
-          .map((r) => ({ expiryDate: r.expiryDate!, expMs: parseDateToUtcMs(r.expiryDate) }))
-          .filter((x) => x.expMs !== null && (todayStartMs === null || x.expMs >= todayStartMs))
-          .sort((a, b) => (a.expMs ?? Number.MAX_SAFE_INTEGER) - (b.expMs ?? Number.MAX_SAFE_INTEGER));
-
-        if (validExpiries.length > 0) {
-          nearestExpiryDate = validExpiries[0].expiryDate;
-          isExpiryDay = todayStartMs !== null && validExpiries[0].expMs === todayStartMs;
-        }
-      } catch {
-        // Non-fatal if broker search temporarily unavailable
-      }
-    }
-
-    // Fetch yesterday's SENSEX High & Low from PostgreSQL Candle table first
-    let prevDayHigh: ReturnType<typeof d> | null = null;
-    let prevDayLow: ReturnType<typeof d> | null = null;
-    let prevTradingDate: string | null = null;
-
-    try {
-      const prevRow = await prisma.candle.findFirst({
-        where: { exchange: 'BSE', token: '1', tradingDate: { lt: today } },
-        orderBy: { tradingDate: 'desc' },
-        select: { tradingDate: true },
-      });
-      if (prevRow) {
-        prevTradingDate = prevRow.tradingDate;
-        const agg = await prisma.candle.aggregate({
-          where: { exchange: 'BSE', token: '1', tradingDate: prevTradingDate },
-          _max: { high: true },
-          _min: { low: true },
-        });
-        if (agg._max.high && agg._min.low) {
-          prevDayHigh = d(agg._max.high);
-          prevDayLow = d(agg._min.low);
-        }
-      }
-    } catch {
-      // Fall back to TPSeries
-    }
-
-    // Fallback to Zebu TPSeries (last 6 calendar days) if DB doesn't have yesterday's SENSEX candles
-    if ((!prevDayHigh || !prevDayLow) && this.broker.isAuthenticated?.() && this.broker.getTimePriceSeries) {
-      try {
-        const [y, m, day] = today.split('-').map(Number);
-        const todayMidnightUtc = Math.floor(Date.UTC(y, m - 1, day, 0, 0, 0) / 1000);
-        const startSec = todayMidnightUtc - 6 * 86_400;
-        const bars = await this.broker.getTimePriceSeries({
-          exchange: 'BSE',
-          token: '1',
-          startEpochSec: startSec,
-          endEpochSec: todayMidnightUtc,
-          intervalMinutes: 1,
-        });
-        const byDate = new Map<string, { high: ReturnType<typeof d>; low: ReturnType<typeof d> }>();
-        for (const b of bars) {
-          const bDate = getIstDateString(new Date(b.bucketTime * 1000));
-          if (bDate >= today) continue;
-          const cur = byDate.get(bDate);
-          if (!cur) {
-            byDate.set(bDate, { high: b.high, low: b.low });
-          } else {
-            if (b.high.gt(cur.high)) cur.high = b.high;
-            if (b.low.lt(cur.low)) cur.low = b.low;
-          }
-        }
-        const dates = Array.from(byDate.keys()).sort();
-        if (dates.length > 0) {
-          prevTradingDate = dates[dates.length - 1];
-          prevDayHigh = byDate.get(prevTradingDate)!.high;
-          prevDayLow = byDate.get(prevTradingDate)!.low;
-        }
-      } catch {
-        // Non-fatal
-      }
-    }
-
-    this.expiryStrategy.setExpiryContext({
-      isExpiryDay,
-      nearestExpiryDate,
-      prevDayHigh,
-      prevDayLow,
-      prevTradingDate,
-    });
   }
 
   setOnStateChanged(cb: () => void): void {
@@ -401,7 +278,7 @@ export class StrategyEngine {
 
     const clock = getIstClock();
 
-    // Route BSE|1 (SENSEX) candles to SENSEX_SQUEEZE and SENSEX_EXPIRY
+    // Route BSE|1 (SENSEX) candles to SENSEX_SQUEEZE
     if (candle.exchange === 'BSE' && candle.token === '1') {
       const outcome = this.strategy.onCandleClose(candle, clock);
 
@@ -445,15 +322,6 @@ export class StrategyEngine {
       if (outcome.exit) {
         await executionLogger.risk('ISL_DETECTED', outcome.exit.label);
       }
-
-      // Also evaluate SENSEX Intraday (Expiry Days Only)
-      const expiryOutcome = this.expiryStrategy.onCandleClose(candle, clock);
-      if (expiryOutcome.signal) {
-        await executionLogger.strategy(
-          'SENSEX_EXPIRY_SIGNAL',
-          `[SENSEX Expiry] ${expiryOutcome.signal.reason}`
-        );
-      }
     }
 
     // Route NSE|26000 (NIFTY) candles to NIFTY_INTRADAY
@@ -468,7 +336,7 @@ export class StrategyEngine {
     const clock = getIstClock();
     const config = await this.getOrCreateConfig();
 
-    // SENSEX Index tick (BSE|1): sub-millisecond check for SENSEX_SQUEEZE & SENSEX_EXPIRY
+    // SENSEX Index tick (BSE|1): sub-millisecond check for SENSEX_SQUEEZE
     if (tick.exchange === config.underlyingExchange && tick.token === config.underlyingToken) {
       const tickAction = this.strategy.onIndexTick(tick, clock);
       if (tickAction.signalToExecuteNow) {
@@ -476,11 +344,6 @@ export class StrategyEngine {
       }
       if (tickAction.exitToExecuteNow) {
         await this.executeAtomicStrategyExit(tickAction.exitToExecuteNow, 'SENSEX_SQUEEZE');
-      }
-
-      const expiryAction = this.expiryStrategy.onIndexTick(tick, clock);
-      if (expiryAction.signalToExecuteNow) {
-        await this.handleSignalForStrategy('SENSEX_EXPIRY', expiryAction.signalToExecuteNow);
       }
       return;
     }
@@ -580,7 +443,7 @@ export class StrategyEngine {
           .catch(() => null);
       }
 
-      // 4. Break-even / trailing ratchet (+50% -> cost on SENSEX_EXPIRY & NIFTY_INTRADAY; null on SENSEX_SQUEEZE)
+      // 4. Break-even / trailing ratchet (+50% -> cost on NIFTY_INTRADAY; null on SENSEX_SQUEEZE)
       if (!hasPendingBuy) {
         const ratchet = strat.computeRatchetSl({
           avgEntryPrice: avgEntry,
@@ -995,10 +858,7 @@ export class StrategyEngine {
           );
         }
       }
-    } else if (
-      accountSlot === 1 &&
-      (params.strategyId === 'SENSEX_EXPIRY' || params.strategyId === 'NIFTY_INTRADAY')
-    ) {
+    } else if (accountSlot === 1 && params.strategyId === 'NIFTY_INTRADAY') {
       const active = await this.dedicatedBackends?.[params.strategyId]?.auth.getActiveSession();
       if (!active) {
         throw new Error(
@@ -1046,7 +906,7 @@ export class StrategyEngine {
   ): Promise<void> {
     if (!strategyId) {
       await Promise.allSettled(
-        (['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const).map((sid) =>
+        (['SENSEX_SQUEEZE', 'NIFTY_INTRADAY'] as const).map((sid) =>
           this.executeAtomicStrategyExit(instruction, sid)
         )
       );
@@ -1241,25 +1101,6 @@ export class StrategyEngine {
       const action = this.strategy.onIndexTick(syntheticTick, clock);
       if (action.signalToExecuteNow) {
         await this.handleSignalForStrategy('SENSEX_SQUEEZE', action.signalToExecuteNow);
-      }
-    }
-
-    // Authoritative server-clock trigger for next-minute open entry (SENSEX_EXPIRY)
-    const expState = this.expiryStrategy.getState();
-    if (
-      expState.pendingEntrySignal &&
-      currentBucket >= expState.pendingEntrySignal.executeAtBucket &&
-      !this.processingSignals.has('SENSEX_EXPIRY')
-    ) {
-      const syntheticTick: MarketTick = {
-        exchange: 'BSE',
-        token: '1',
-        ltp: expState.pendingEntrySignal.triggerPrice,
-        timestampMs: clock.epochMs,
-      };
-      const action = this.expiryStrategy.onIndexTick(syntheticTick, clock);
-      if (action.signalToExecuteNow) {
-        await this.handleSignalForStrategy('SENSEX_EXPIRY', action.signalToExecuteNow);
       }
     }
 

@@ -156,11 +156,11 @@ function resolveUniqueJsonPath(): string | null {
 }
 
 /**
- * Loads read-only historical trade ledgers for SENSEX_EXPIRY (127 trades) and NIFTY_INTRADAY (444 trades)
+ * Loads read-only historical trade ledger for NIFTY_INTRADAY (444 trades)
  * extracted from Strategy_Report (1).html → Unique System → Ledger (Every Trade).
  */
 export function loadUniqueSystemLedger(
-  strategyId: 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY'
+  strategyId: 'NIFTY_INTRADAY'
 ): { params: Record<string, unknown>; trades: HistoricalSqueezeTrade[] } | null {
   if (!cachedUniqueLedgers) {
     const jsonPath = resolveUniqueJsonPath();

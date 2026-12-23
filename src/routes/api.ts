@@ -104,7 +104,6 @@ const updateSettingsSchema = z.object({
   strategyConfigs: z
     .object({
       SENSEX_SQUEEZE: perStrategyConfigSchema.optional(),
-      SENSEX_EXPIRY: perStrategyConfigSchema.optional(),
       NIFTY_INTRADAY: perStrategyConfigSchema.optional(),
     })
     .optional(),
@@ -147,13 +146,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
 
   const parseDedicatedStrategyId = (raw: string): DedicatedStrategyId | null => {
     const up = raw.trim().toUpperCase();
-    if (up === 'SENSEX_EXPIRY' || up === 'NIFTY_INTRADAY') return up;
+    if (up === 'NIFTY_INTRADAY') return up;
     return null;
   };
 
   const parseMultiStrategyId = (raw: string): MultiAccountStrategyId | null => {
     const up = raw.trim().toUpperCase();
-    if (up === 'SENSEX_SQUEEZE' || up === 'SENSEX_EXPIRY' || up === 'NIFTY_INTRADAY') return up;
+    if (up === 'SENSEX_SQUEEZE' || up === 'NIFTY_INTRADAY') return up;
     return null;
   };
 
@@ -163,7 +162,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
   ): StrategyBrokerAuthService | null => {
     const fromMulti = multiAccountAuths?.[sid]?.[slot];
     if (fromMulti) return fromMulti;
-    if (slot === 1 && (sid === 'SENSEX_EXPIRY' || sid === 'NIFTY_INTRADAY')) {
+    if (slot === 1 && sid === 'NIFTY_INTRADAY') {
       return dedicatedAuths?.[sid] ?? null;
     }
     return null;
@@ -213,20 +212,18 @@ export function createApiRouter(deps: ApiDependencies): Router {
       );
     };
 
-    const [sq, sx, nf] = await Promise.all([
+    const [sq, nf] = await Promise.all([
       buildForStrategy('SENSEX_SQUEEZE'),
-      buildForStrategy('SENSEX_EXPIRY'),
       buildForStrategy('NIFTY_INTRADAY'),
     ]);
     return {
       SENSEX_SQUEEZE: sq,
-      SENSEX_EXPIRY: sx,
       NIFTY_INTRADAY: nf,
     };
   };
 
   /**
-   * Mandatory LIVE Safety Guards for dedicated-account strategies (`SENSEX_EXPIRY`, `NIFTY_INTRADAY`):
+   * Mandatory LIVE Safety Guards for dedicated-account strategies (`NIFTY_INTRADAY`):
    * 1. Requires at least ONE active dedicated Zebu MYNT QuickAuth session across Accounts 1..4.
    * 2. Same-Account Block: prevents two active strategies (or two slots of the same strategy)
    *    from using the exact same Zebu Client ID simultaneously.
@@ -266,26 +263,6 @@ export function createApiRouter(deps: ApiDependencies): Router {
       }
     }
 
-    const otherSid: DedicatedStrategyId =
-      sid === 'SENSEX_EXPIRY' ? 'NIFTY_INTRADAY' : 'SENSEX_EXPIRY';
-    const currentCfg = await strategyEngine.getOrCreateConfig();
-    const otherEnabled = extractStrategyConfigs(currentCfg)[otherSid].enabled;
-    if (otherEnabled) {
-      for (const slot of ACCOUNT_SLOTS) {
-        const otherAuth = getSlotAuth(otherSid, slot);
-        if (!otherAuth) continue;
-        const otherActive = await otherAuth.getActiveSession();
-        const otherUid = otherActive?.bundle.uid.trim().toUpperCase();
-        if (otherUid && activeSessions.some((s) => s.uid === otherUid)) {
-          return {
-            ok: false,
-            status: 409,
-            error: `${label} cannot use the same Zebu account (${otherActive!.bundle.uid}) as ${STRATEGY_META[otherSid].shortName}. Use separate Zebu MYNT accounts for independent strategies.`,
-          };
-        }
-      }
-    }
-
     return { ok: true };
   };
 
@@ -294,7 +271,6 @@ export function createApiRouter(deps: ApiDependencies): Router {
   > => {
     const multi = await getMultiAccountStatuses();
     return {
-      SENSEX_EXPIRY: multi.SENSEX_EXPIRY[0],
       NIFTY_INTRADAY: multi.NIFTY_INTRADAY[0],
     };
   };
@@ -359,9 +335,6 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const niftyTick = wsClient.getLatestTick('NSE', '26000');
 
       const squeezeState = strategyEngine.getStrategy('SENSEX_SQUEEZE').getState();
-      const expiryStrat = strategyEngine.getExpiryStrategy();
-      const expiryState = expiryStrat.getState();
-      const expiryLevels = expiryStrat.getLevels();
       const niftyStrat = strategyEngine.getNiftyStrategy();
       const niftyState = niftyStrat.getState();
       const niftyLevels = niftyStrat.getLevels();
@@ -419,12 +392,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const buildStrategyDashboard = (sid: ManagedStrategyId) => {
         const meta = STRATEGY_META[sid];
         const stCfg = allConfigs[sid];
-        const stState =
-          sid === 'SENSEX_SQUEEZE'
-            ? squeezeState
-            : sid === 'SENSEX_EXPIRY'
-              ? expiryState
-              : niftyState;
+        const stState = sid === 'SENSEX_SQUEEZE' ? squeezeState : niftyState;
         const stPositions = serializedPositions.filter((p) => p.strategyId === sid);
         const stUnrealized = stPositions.reduce((acc, p) => acc.plus(d(p.unrealizedPnl)), d(0));
         const stRealized = todayTrades
@@ -452,7 +420,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
           underlyingToken: meta.underlyingToken,
           enabled: stCfg.enabled,
           config: stCfg,
-          requiresDedicatedAccount: sid === 'SENSEX_EXPIRY' || sid === 'NIFTY_INTRADAY',
+          requiresDedicatedAccount: sid === 'NIFTY_INTRADAY',
           broker_connected: connectedAccounts.length > 0,
           broker_user_id_masked: primaryAcct?.broker_user_id_masked ?? null,
           broker_available_margin: combinedAvailableMargin.toFixed(2),
@@ -493,12 +461,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
                   entryTargetTime: squeezeState.activeSqueezeRange.entryTargetTime,
                 }
               : null,
-          levels:
-            sid === 'SENSEX_EXPIRY'
-              ? expiryLevels
-              : sid === 'NIFTY_INTRADAY'
-                ? niftyLevels
-                : null,
+          levels: sid === 'NIFTY_INTRADAY' ? niftyLevels : null,
           positions: stPositions,
           candles: sid === 'NIFTY_INTRADAY' ? niftyCandles : sensexCandles,
           markers: stState.markers,
@@ -507,7 +470,6 @@ export function createApiRouter(deps: ApiDependencies): Router {
 
       const strategies = [
         buildStrategyDashboard('SENSEX_SQUEEZE'),
-        buildStrategyDashboard('SENSEX_EXPIRY'),
         buildStrategyDashboard('NIFTY_INTRADAY'),
       ];
 
@@ -543,10 +505,6 @@ export function createApiRouter(deps: ApiDependencies): Router {
               : todaySession?.openingReference
                 ? d(todaySession.openingReference).toFixed(2)
                 : null,
-            prevDayHigh: expiryLevels.prevDayHigh,
-            prevDayLow: expiryLevels.prevDayLow,
-            isExpiryDay: expiryLevels.isExpiryDay,
-            nearestExpiryDate: expiryLevels.nearestExpiryDate,
           },
           nifty: {
             exchange: 'NSE',
@@ -700,12 +658,12 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
   });
 
-  // Backward-compatible Slot 1 Zebu MYNT QuickAuth endpoints for SENSEX_EXPIRY and NIFTY_INTRADAY
+  // Backward-compatible Slot 1 Zebu MYNT QuickAuth endpoints for NIFTY_INTRADAY
   router.post('/strategies/:strategyId/account/connect', async (req: Request, res: Response) => {
     try {
       const sid = parseDedicatedStrategyId(String(req.params.strategyId));
       if (!sid || !dedicatedAuths?.[sid]) {
-        res.status(404).json({ error: 'Dedicated account is only supported for SENSEX_EXPIRY and NIFTY_INTRADAY.' });
+        res.status(404).json({ error: 'Dedicated account is only supported for NIFTY_INTRADAY.' });
         return;
       }
 
@@ -727,7 +685,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
     try {
       const sid = parseDedicatedStrategyId(String(req.params.strategyId));
       if (!sid || !dedicatedAuths?.[sid]) {
-        res.status(404).json({ error: 'Dedicated account is only supported for SENSEX_EXPIRY and NIFTY_INTRADAY.' });
+        res.status(404).json({ error: 'Dedicated account is only supported for NIFTY_INTRADAY.' });
         return;
       }
 
@@ -744,7 +702,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
     try {
       const sid = parseDedicatedStrategyId(String(req.params.strategyId));
       if (!sid || !dedicatedAuths?.[sid]) {
-        res.status(404).json({ error: 'Dedicated account is only supported for SENSEX_EXPIRY and NIFTY_INTRADAY.' });
+        res.status(404).json({ error: 'Dedicated account is only supported for NIFTY_INTRADAY.' });
         return;
       }
 
@@ -762,8 +720,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const currentConfig = await strategyEngine.getOrCreateConfig(true);
       const allConfigs = extractStrategyConfigs(currentConfig);
 
-      // Safety Guards: if SENSEX_EXPIRY or NIFTY_INTRADAY is enabled, require its own dedicated Zebu account & block same-account conflict
-      for (const sid of ['SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const) {
+      // Safety Guards: if NIFTY_INTRADAY is enabled, require its own dedicated Zebu account & block same-account conflict
+      for (const sid of ['NIFTY_INTRADAY'] as const) {
         if (allConfigs[sid].enabled) {
           const check = await validateDedicatedStrategyForLive(sid, allConfigs.SENSEX_SQUEEZE.enabled);
           if (!check.ok) {
@@ -843,7 +801,6 @@ export function createApiRouter(deps: ApiDependencies): Router {
         );
       } else if (dedicatedReconcilers) {
         await Promise.all([
-          dedicatedReconcilers.SENSEX_EXPIRY.reconcileNow().catch(() => null),
           dedicatedReconcilers.NIFTY_INTRADAY.reconcileNow().catch(() => null),
         ]);
       }
@@ -897,15 +854,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
   router.get('/strategy', (req: Request, res: Response) => {
     const rawId = String(req.query.strategyId ?? 'SENSEX_SQUEEZE').toUpperCase();
     const strategyId: ManagedStrategyId =
-      rawId === 'SENSEX_EXPIRY' || rawId === 'NIFTY_INTRADAY'
-        ? (rawId as ManagedStrategyId)
-        : 'SENSEX_SQUEEZE';
+      rawId === 'NIFTY_INTRADAY' ? 'NIFTY_INTRADAY' : 'SENSEX_SQUEEZE';
 
     const strategy = strategyEngine.getStrategy(strategyId);
     const state = strategy.getState();
     res.json({
       strategyId,
-      availableStrategies: (['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const).map(
+      availableStrategies: (['SENSEX_SQUEEZE', 'NIFTY_INTRADAY'] as const).map(
         (id) => ({
           id,
           shortName: STRATEGY_META[id].shortName,
@@ -942,18 +897,15 @@ export function createApiRouter(deps: ApiDependencies): Router {
     });
   });
 
-  // Read-only Historical Reference Ledgers for all 3 strategies:
+  // Read-only Historical Reference Ledgers:
   // - SENSEX_SQUEEZE: 196 trades from PnL_Dashboard_Nov2026.html
-  // - SENSEX_EXPIRY: 127 trades from Strategy_Report (1).html (Unique System -> SX)
   // - NIFTY_INTRADAY: 444 trades from Strategy_Report (1).html (Unique System -> NF)
   router.get('/strategy/historical-ledger', (req: Request, res: Response) => {
     const rawId = String(req.query.strategyId ?? 'SENSEX_SQUEEZE').toUpperCase();
     const strategyId: ManagedStrategyId =
-      rawId === 'SENSEX_EXPIRY' || rawId === 'NIFTY_INTRADAY'
-        ? (rawId as ManagedStrategyId)
-        : 'SENSEX_SQUEEZE';
+      rawId === 'NIFTY_INTRADAY' ? 'NIFTY_INTRADAY' : 'SENSEX_SQUEEZE';
 
-    if (strategyId === 'SENSEX_EXPIRY' || strategyId === 'NIFTY_INTRADAY') {
+    if (strategyId === 'NIFTY_INTRADAY') {
       const uniqueLedger = loadUniqueSystemLedger(strategyId);
       if (!uniqueLedger) {
         res.json({ available: false, strategyId, summary: null, trades: [], skipped: [] });
@@ -1166,10 +1118,6 @@ export function createApiRouter(deps: ApiDependencies): Router {
               ...existingStratConfigs.SENSEX_SQUEEZE,
               ...(input.strategyConfigs.SENSEX_SQUEEZE ?? {}),
             },
-            SENSEX_EXPIRY: {
-              ...existingStratConfigs.SENSEX_EXPIRY,
-              ...(input.strategyConfigs.SENSEX_EXPIRY ?? {}),
-            },
             NIFTY_INTRADAY: {
               ...existingStratConfigs.NIFTY_INTRADAY,
               ...(input.strategyConfigs.NIFTY_INTRADAY ?? {}),
@@ -1177,8 +1125,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
           }
         : existingStratConfigs;
 
-      // Safety Guards: block enabling SENSEX_EXPIRY or NIFTY_INTRADAY without its own dedicated Zebu account (or if same Client ID as main)
-      for (const sid of ['SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const) {
+      // Safety Guards: block enabling NIFTY_INTRADAY without its own dedicated Zebu account (or if same Client ID as main)
+      for (const sid of ['NIFTY_INTRADAY'] as const) {
         if (mergedStratConfigs[sid].enabled) {
           const check = await validateDedicatedStrategyForLive(
             sid,
@@ -1318,15 +1266,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const direction = req.query.direction === 'PE' ? 'PE' : 'CE';
       const rawStrat = String(req.query.strategyId ?? 'SENSEX_SQUEEZE').toUpperCase();
       const strategyId: ManagedStrategyId =
-        rawStrat === 'SENSEX_EXPIRY' || rawStrat === 'NIFTY_INTRADAY'
-          ? (rawStrat as ManagedStrategyId)
-          : 'SENSEX_SQUEEZE';
+        rawStrat === 'NIFTY_INTRADAY' ? 'NIFTY_INTRADAY' : 'SENSEX_SQUEEZE';
       const config = await strategyEngine.getOrCreateConfig();
       const meta = STRATEGY_META[strategyId];
       const stratCfg = extractStrategyConfigs(config)[strategyId];
 
       let limitsBroker = zebuClient;
-      if (strategyId === 'SENSEX_EXPIRY' || strategyId === 'NIFTY_INTRADAY') {
+      if (strategyId === 'NIFTY_INTRADAY') {
         const auth = dedicatedAuths?.[strategyId];
         const active = auth ? await auth.getActiveSession() : null;
         if (!active || !auth) {

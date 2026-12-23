@@ -119,22 +119,17 @@ export async function runStartupRecovery(deps: {
     }
   }
 
-  // Restore today's NIFTY candles & open/completed state for SENSEX_EXPIRY and NIFTY_INTRADAY
-  const [niftyCandlesToday, openExpiryPos, openNiftyPos, expiryTradesCount, niftyTradesCount] =
-    await Promise.all([
-      prisma.candle.findMany({
-        where: { tradingDate: today, exchange: 'NSE', token: '26000' },
-        orderBy: { bucketTime: 'asc' },
-      }),
-      prisma.position.findFirst({
-        where: { tradingDate: today, strategyId: 'SENSEX_EXPIRY', status: 'OPEN' },
-      }),
-      prisma.position.findFirst({
-        where: { tradingDate: today, strategyId: 'NIFTY_INTRADAY', status: 'OPEN' },
-      }),
-      prisma.tradeRecord.count({ where: { tradingDate: today, strategyId: 'SENSEX_EXPIRY' } }),
-      prisma.tradeRecord.count({ where: { tradingDate: today, strategyId: 'NIFTY_INTRADAY' } }),
-    ]);
+  // Restore today's NIFTY candles & open/completed state for NIFTY_INTRADAY
+  const [niftyCandlesToday, openNiftyPos, niftyTradesCount] = await Promise.all([
+    prisma.candle.findMany({
+      where: { tradingDate: today, exchange: 'NSE', token: '26000' },
+      orderBy: { bucketTime: 'asc' },
+    }),
+    prisma.position.findFirst({
+      where: { tradingDate: today, strategyId: 'NIFTY_INTRADAY', status: 'OPEN' },
+    }),
+    prisma.tradeRecord.count({ where: { tradingDate: today, strategyId: 'NIFTY_INTRADAY' } }),
+  ]);
 
   if (niftyCandlesToday.length > 0) {
     strategyEngine.getNiftyStrategy().hydrateHistoricalCandles(
@@ -152,13 +147,6 @@ export async function runStartupRecovery(deps: {
         volume: Number(c.volume),
       }))
     );
-  }
-  if (openExpiryPos) {
-    strategyEngine
-      .getExpiryStrategy()
-      .restoreOpenPosition(today, openExpiryPos.optionType === 'PE' ? 'PE' : 'CE');
-  } else if (expiryTradesCount > 0) {
-    strategyEngine.getExpiryStrategy().markDayCompleted('Day already completed (restored from PostgreSQL)');
   }
   if (openNiftyPos) {
     strategyEngine
@@ -229,7 +217,6 @@ export async function runStartupRecovery(deps: {
     }
 
     const recon = await reconciliationService.reconcileNow();
-    await strategyEngine.refreshExpiryAndPrevDayContext();
     await executionLogger.info(
       'RECOVERY',
       `Auto-restored Zebu MYNT session (${maskSecret(active.account.clientId)}), reconnected NorenWSTP, reconciled ${recon.ordersSynced} order(s) and ${openPositions.length} open leg(s).`

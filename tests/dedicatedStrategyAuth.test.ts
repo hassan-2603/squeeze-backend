@@ -8,15 +8,13 @@ import {
 } from '../src/services/broker/strategyBrokerAuthService.js';
 import { ZebuMyntClient } from '../src/services/broker/zebuClient.js';
 
-describe('Dedicated Strategy Zebu MYNT QuickAuth Isolation (SENSEX_EXPIRY & NIFTY_INTRADAY)', () => {
+describe('Dedicated Strategy Zebu MYNT QuickAuth Isolation (NIFTY_INTRADAY)', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
   it('uses completely unique broker_name keys separate from main website Zebu MYNT row', () => {
-    expect(DEDICATED_BROKER_NAMES.SENSEX_EXPIRY).toBe('zebu_strategy_sensex_expiry');
     expect(DEDICATED_BROKER_NAMES.NIFTY_INTRADAY).toBe('zebu_strategy_nifty_intraday');
-    expect(DEDICATED_BROKER_NAMES.SENSEX_EXPIRY).not.toBe('Zebu MYNT');
     expect(DEDICATED_BROKER_NAMES.NIFTY_INTRADAY).not.toBe('Zebu MYNT');
   });
 
@@ -53,8 +51,8 @@ describe('Dedicated Strategy Zebu MYNT QuickAuth Isolation (SENSEX_EXPIRY & NIFT
 
     const futureExpiry = new Date(Date.now() + 6 * 3600 * 1000);
     vi.spyOn(prisma.brokerAccount, 'findFirst').mockResolvedValue({
-      id: 'acct-exp-1',
-      brokerName: 'zebu_strategy_sensex_expiry',
+      id: 'acct-nif-1',
+      brokerName: 'zebu_strategy_nifty_intraday',
       clientId: '47000S99',
       accountId: '47000S99',
       isConnected: true,
@@ -65,7 +63,7 @@ describe('Dedicated Strategy Zebu MYNT QuickAuth Isolation (SENSEX_EXPIRY & NIFT
       expiresAt: futureExpiry,
     } as never);
 
-    const auth = new StrategyBrokerAuthService('SENSEX_EXPIRY', fakeClient);
+    const auth = new StrategyBrokerAuthService('NIFTY_INTRADAY', fakeClient);
     const status = await auth.connect({
       user_id: '47000S99',
       password: 'MySecretPassword',
@@ -79,7 +77,7 @@ describe('Dedicated Strategy Zebu MYNT QuickAuth Isolation (SENSEX_EXPIRY & NIFT
       expect.objectContaining({
         where: {
           brokerName_clientId: {
-            brokerName: 'zebu_strategy_sensex_expiry',
+            brokerName: 'zebu_strategy_nifty_intraday',
             clientId: '47000S99',
           },
         },
@@ -157,7 +155,6 @@ describe('Dedicated Strategy Zebu MYNT QuickAuth Isolation (SENSEX_EXPIRY & NIFT
       strikeCount: 1,
       strategyConfigs: {
         SENSEX_SQUEEZE: { enabled: true, allocationMode: 'FIXED_PREMIUM', fixedLots: 1, capitalPercent: 10, strikeCount: 1 },
-        SENSEX_EXPIRY: { enabled: true, allocationMode: 'FIXED_PREMIUM', fixedLots: 1, capitalPercent: 10, strikeCount: 1 },
         NIFTY_INTRADAY: { enabled: true, allocationMode: 'FIXED_PREMIUM', fixedLots: 1, capitalPercent: 10, strikeCount: 1 },
       },
     } as never);
@@ -184,13 +181,12 @@ describe('Dedicated Strategy Zebu MYNT QuickAuth Isolation (SENSEX_EXPIRY & NIFT
         }),
       })
     );
-    // Disables NIFTY_INTRADAY only, leaving SENSEX_SQUEEZE and SENSEX_EXPIRY untouched!
+    // Disables NIFTY_INTRADAY only, leaving SENSEX_SQUEEZE untouched!
     expect(cfgUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           strategyConfigs: expect.objectContaining({
             SENSEX_SQUEEZE: expect.objectContaining({ enabled: true }),
-            SENSEX_EXPIRY: expect.objectContaining({ enabled: true }),
             NIFTY_INTRADAY: expect.objectContaining({ enabled: false }),
           }),
         }),

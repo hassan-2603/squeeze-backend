@@ -13,13 +13,12 @@ import { ZebuSessionBundle } from './types.js';
 import { executionLogger } from '../logging/executionLogger.js';
 import { extractStrategyConfigs } from '../strategy/strategyConfigHelper.js';
 
-export type DedicatedStrategyId = 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY';
-export type MultiAccountStrategyId = 'SENSEX_SQUEEZE' | 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY';
+export type DedicatedStrategyId = 'NIFTY_INTRADAY';
+export type MultiAccountStrategyId = 'SENSEX_SQUEEZE' | 'NIFTY_INTRADAY';
 export type AccountSlot = 1 | 2 | 3 | 4;
 export const ACCOUNT_SLOTS: readonly AccountSlot[] = [1, 2, 3, 4];
 
 export const DEDICATED_BROKER_NAMES: Record<DedicatedStrategyId, string> = {
-  SENSEX_EXPIRY: 'zebu_strategy_sensex_expiry',
   NIFTY_INTRADAY: 'zebu_strategy_nifty_intraday',
 };
 
@@ -27,7 +26,6 @@ export const DEDICATED_BROKER_NAMES: Record<DedicatedStrategyId, string> = {
  * Returns the unique `broker_accounts.brokerName` key for a given (strategyId, accountSlot).
  * Preserves 100% backward compatibility with all existing Slot 1 rows:
  * - SENSEX_SQUEEZE slot 1 -> 'Zebu MYNT' (main account)
- * - SENSEX_EXPIRY  slot 1 -> 'zebu_strategy_sensex_expiry'
  * - NIFTY_INTRADAY slot 1 -> 'zebu_strategy_nifty_intraday'
  * - Slots 2, 3, 4         -> '<base>_2', '<base>_3', '<base>_4'
  */
@@ -41,9 +39,7 @@ export function getStrategyAccountBrokerName(
   const base =
     strategyId === 'SENSEX_SQUEEZE'
       ? 'zebu_strategy_sensex_squeeze'
-      : strategyId === 'SENSEX_EXPIRY'
-        ? 'zebu_strategy_sensex_expiry'
-        : 'zebu_strategy_nifty_intraday';
+      : 'zebu_strategy_nifty_intraday';
   return slot === 1 ? base : `${base}_${slot}`;
 }
 
@@ -373,7 +369,7 @@ export class StrategyBrokerAuthService {
     const othersConnected = this.hasOtherConnectedSlots
       ? await this.hasOtherConnectedSlots().catch(() => false)
       : false;
-    if (!othersConnected && (this.strategyId === 'SENSEX_EXPIRY' || this.strategyId === 'NIFTY_INTRADAY')) {
+    if (!othersConnected && this.strategyId === 'NIFTY_INTRADAY') {
       const cfg = await prisma.tradingConfig.findUnique({ where: { id: 1 } });
       if (cfg) {
         const all = extractStrategyConfigs(cfg);

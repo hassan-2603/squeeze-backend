@@ -41,13 +41,6 @@ const { memOrderSlices, memPositions, memTrades, mockTradingConfig } = vi.hoiste
         capitalPercent: 10,
         strikeCount: 1,
       },
-      SENSEX_EXPIRY: {
-        enabled: true,
-        allocationMode: 'FIXED_PREMIUM',
-        fixedLots: 1,
-        capitalPercent: 10,
-        strikeCount: 1,
-      },
       NIFTY_INTRADAY: {
         enabled: true,
         allocationMode: 'FIXED_PREMIUM',
@@ -357,18 +350,16 @@ describe('Four Parallel Zebu Accounts Execution Architecture', () => {
   it('preserves backward-compatible Slot 1 broker names and assigns unique keys for Slots 2-4', () => {
     expect(getStrategyAccountBrokerName('SENSEX_SQUEEZE', 1)).toBe('Zebu MYNT');
     expect(getStrategyAccountBrokerName('SENSEX_SQUEEZE', 2)).toBe('zebu_strategy_sensex_squeeze_2');
-    expect(getStrategyAccountBrokerName('SENSEX_EXPIRY', 1)).toBe('zebu_strategy_sensex_expiry');
-    expect(getStrategyAccountBrokerName('SENSEX_EXPIRY', 4)).toBe('zebu_strategy_sensex_expiry_4');
     expect(getStrategyAccountBrokerName('NIFTY_INTRADAY', 1)).toBe('zebu_strategy_nifty_intraday');
     expect(getStrategyAccountBrokerName('NIFTY_INTRADAY', 3)).toBe('zebu_strategy_nifty_intraday_3');
 
     const allKeys = new Set<string>();
-    for (const sid of ['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const) {
+    for (const sid of ['SENSEX_SQUEEZE', 'NIFTY_INTRADAY'] as const) {
       for (const slot of ACCOUNT_SLOTS) {
         allKeys.add(getStrategyAccountBrokerName(sid, slot));
       }
     }
-    expect(allKeys.size).toBe(12);
+    expect(allKeys.size).toBe(8);
   });
 
   it('fans out one strategy signal to all 4 accounts IN PARALLEL with independent capital sizing, SL, parallel exit, and duplicate protection', async () => {
@@ -499,7 +490,7 @@ describe('Four Parallel Zebu Accounts Execution Architecture', () => {
     expect(brokers[3].placedBuyOrders).toBe(2);
   });
 
-  it('activates +50% breakeven for SENSEX_EXPIRY and NIFTY_INTRADAY without ModifyOrder and exits cleanly on breakeven hit', async () => {
+  it('activates +50% breakeven for NIFTY_INTRADAY without ModifyOrder and exits cleanly on breakeven hit', async () => {
     const brokerAcct1 = createMockAccountBroker({ uid: 'NIF-1', availableMargin: 1_000_000 });
     const exec1 = new ExecutionEngine(brokerAcct1);
     const mockWs = {
@@ -515,7 +506,6 @@ describe('Four Parallel Zebu Accounts Execution Architecture', () => {
       undefined,
       {
         NIFTY_INTRADAY: [{ accountSlot: 1, broker: brokerAcct1, executionEngine: exec1 }],
-        SENSEX_EXPIRY: [{ accountSlot: 1, broker: brokerAcct1, executionEngine: exec1 }],
       }
     );
 

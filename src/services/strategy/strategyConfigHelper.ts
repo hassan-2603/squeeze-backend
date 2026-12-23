@@ -1,7 +1,7 @@
 import { TradingConfig } from '@prisma/client';
 import { ALLOWED_STRIKE_COUNTS, StrikeCount } from '../allocation/capitalAllocator.js';
 
-export type ManagedStrategyId = 'SENSEX_SQUEEZE' | 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY';
+export type ManagedStrategyId = 'SENSEX_SQUEEZE' | 'NIFTY_INTRADAY';
 
 export interface PerStrategyConfig {
   enabled: boolean;
@@ -13,7 +13,6 @@ export interface PerStrategyConfig {
 
 export interface AllStrategyConfigs {
   SENSEX_SQUEEZE: PerStrategyConfig;
-  SENSEX_EXPIRY: PerStrategyConfig;
   NIFTY_INTRADAY: PerStrategyConfig;
 }
 
@@ -35,17 +34,6 @@ export const STRATEGY_META: Record<ManagedStrategyId, StrategyInstrumentMeta> = 
     name: 'SENSEX Squeeze Everyday',
     shortName: 'SENSEX Squeeze',
     subtitle: '30-bar <0.15% squeeze breakout (10:00–14:00) • 50% SL • +90% Target • ISL • 15:15 Exit',
-    exchange: 'BFO',
-    underlyingExchange: 'BSE',
-    underlyingSymbol: 'SENSEX',
-    underlyingToken: '1',
-    strikeStep: 100,
-  },
-  SENSEX_EXPIRY: {
-    strategyId: 'SENSEX_EXPIRY',
-    name: 'SENSEX Intraday (Expiry Days Only)',
-    shortName: 'SENSEX Expiry',
-    subtitle: 'Expiry days only • Prev High/Low breakout (09:16–14:00) • 20% SL • +50% Breakeven • 15:15 Exit',
     exchange: 'BFO',
     underlyingExchange: 'BSE',
     underlyingSymbol: 'SENSEX',
@@ -103,13 +91,6 @@ export function extractStrategyConfigs(config: TradingConfig): AllStrategyConfig
       capitalPercent: Number(config.capitalPercent),
       strikeCount: sanitizeStrikeCount(config.multiStrikeEnabled ? config.strikeCount : 1, 1),
     },
-    SENSEX_EXPIRY: sanitizePerStrategy(raw.SENSEX_EXPIRY, {
-      enabled: false,
-      allocationMode: 'FIXED_PREMIUM',
-      fixedLots: 1,
-      capitalPercent: 10,
-      strikeCount: 1,
-    }),
     NIFTY_INTRADAY: sanitizePerStrategy(raw.NIFTY_INTRADAY, {
       enabled: false,
       allocationMode: 'FIXED_PREMIUM',

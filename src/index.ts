@@ -56,7 +56,6 @@ const executionEngine = new ExecutionEngine(zebuClient, broadcastOrderPositionCa
 // Build 4 completely isolated Zebu account slots (Account 1..4) for EVERY strategy:
 // - SENSEX_SQUEEZE Slot 1 = existing main Zebu MYNT account (drives shared NorenWSTP market feed)
 // - SENSEX_SQUEEZE Slots 2..4 = dedicated isolated Zebu MYNT accounts
-// - SENSEX_EXPIRY  Slots 1..4 = dedicated isolated Zebu MYNT accounts
 // - NIFTY_INTRADAY Slots 1..4 = dedicated isolated Zebu MYNT accounts
 // Every slot owns its own ZebuMyntClient, <10 orders/sec GlobalOrderRateLimiter, ExecutionEngine & ReconciliationService.
 const multiAccountAuths: Record<
@@ -64,7 +63,6 @@ const multiAccountAuths: Record<
   Partial<Record<AccountSlot, StrategyBrokerAuthService>>
 > = {
   SENSEX_SQUEEZE: {},
-  SENSEX_EXPIRY: {},
   NIFTY_INTRADAY: {},
 };
 
@@ -88,11 +86,10 @@ const multiAccountBackends: Record<MultiAccountStrategyId, AccountExecutionBacke
   SENSEX_SQUEEZE: [
     { accountSlot: 1, broker: zebuClient, executionEngine },
   ],
-  SENSEX_EXPIRY: [],
   NIFTY_INTRADAY: [],
 };
 
-for (const sid of ['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const) {
+for (const sid of ['SENSEX_SQUEEZE', 'NIFTY_INTRADAY'] as const) {
   for (const slot of ACCOUNT_SLOTS) {
     if (sid === 'SENSEX_SQUEEZE' && slot === 1) continue;
     const auth = new StrategyBrokerAuthService(sid, undefined, slot, {
@@ -109,16 +106,13 @@ for (const sid of ['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const
   }
 }
 
-const expiryBrokerAuth = multiAccountAuths.SENSEX_EXPIRY[1]!;
 const niftyBrokerAuth = multiAccountAuths.NIFTY_INTRADAY[1]!;
-const expiryExecutionEngine = multiAccountBackends.SENSEX_EXPIRY[0].executionEngine;
 const niftyExecutionEngine = multiAccountBackends.NIFTY_INTRADAY[0].executionEngine;
 
 const dedicatedBackends: Record<
   DedicatedStrategyId,
   { auth: StrategyBrokerAuthService; executionEngine: ExecutionEngine }
 > = {
-  SENSEX_EXPIRY: { auth: expiryBrokerAuth, executionEngine: expiryExecutionEngine },
   NIFTY_INTRADAY: { auth: niftyBrokerAuth, executionEngine: niftyExecutionEngine },
 };
 
@@ -143,7 +137,7 @@ const onAtmBrokerSlCascade = (
       label: `ATM_EXCHANGE_${exitKind}_CASCADE [${strategyId} · Acct ${accountSlot}] (${atmSymbol} closed on MYNT — exiting remaining sibling strikes in Acct ${accountSlot} at live price)`,
       immediate: true,
     },
-    strategyId as 'SENSEX_SQUEEZE' | 'SENSEX_EXPIRY' | 'NIFTY_INTRADAY',
+    strategyId as 'SENSEX_SQUEEZE' | 'NIFTY_INTRADAY',
     accountSlot as AccountSlot
   );
 };
@@ -157,7 +151,7 @@ const reconciliationService = new ReconciliationService(
   { strategyId: 'SENSEX_SQUEEZE', accountSlot: 1, onAtmBrokerSlTriggered: onAtmBrokerSlCascade }
 );
 
-// Dedicated isolated ReconciliationServices for every additional slot (11 dedicated slots total)
+// Dedicated isolated ReconciliationServices for every additional slot (7 dedicated slots total)
 const allDedicatedAuths: StrategyBrokerAuthService[] = [];
 const allDedicatedReconcilers: ReconciliationService[] = [];
 const dedicatedSlotReconcilers: Record<
@@ -165,11 +159,10 @@ const dedicatedSlotReconcilers: Record<
   Partial<Record<AccountSlot, ReconciliationService>>
 > = {
   SENSEX_SQUEEZE: { 1: reconciliationService },
-  SENSEX_EXPIRY: {},
   NIFTY_INTRADAY: {},
 };
 
-for (const sid of ['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const) {
+for (const sid of ['SENSEX_SQUEEZE', 'NIFTY_INTRADAY'] as const) {
   for (const backend of multiAccountBackends[sid]) {
     if (!backend.auth) continue;
     const slotAuth = backend.auth;
@@ -191,7 +184,6 @@ for (const sid of ['SENSEX_SQUEEZE', 'SENSEX_EXPIRY', 'NIFTY_INTRADAY'] as const
   }
 }
 
-const expiryReconciliationService = dedicatedSlotReconcilers.SENSEX_EXPIRY[1]!;
 const niftyReconciliationService = dedicatedSlotReconcilers.NIFTY_INTRADAY[1]!;
 
 const onAnyReconciled = () => {
@@ -307,9 +299,6 @@ async function backfillTodayIndexCandles(): Promise<void> {
         }
       }
     }
-
-    // Refresh SENSEX expiry-day status and yesterday's High/Low for SENSEX_EXPIRY
-    await strategyEngine.refreshExpiryAndPrevDayContext();
   } catch {
     // Non-fatal if outside market hours or TPSeries unavailable
   }
@@ -519,11 +508,9 @@ const apiRouter = createApiRouter({
   strategyEngine,
   broadcastState,
   dedicatedAuths: {
-    SENSEX_EXPIRY: expiryBrokerAuth,
     NIFTY_INTRADAY: niftyBrokerAuth,
   },
   dedicatedReconcilers: {
-    SENSEX_EXPIRY: expiryReconciliationService,
     NIFTY_INTRADAY: niftyReconciliationService,
   },
   multiAccountAuths,
