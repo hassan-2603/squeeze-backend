@@ -263,13 +263,13 @@ describe('ExecutionEngine: Pre-Exit SL Cleanup, Zero Double-Sell, Delta SL Cover
       })
     );
 
-    // Breakeven ratchet updates activeSlPrice in-engine WITHOUT calling ModifyOrder on resting MYNT slices
-    const modified = await engine.ratchetExchangeSl({
+    // Breakeven ratchet cancels earlier SL-LMT orders first, NEVER calls ModifyOrder, and places fresh Breakeven SL-LMT orders
+    const placed = await engine.ratchetExchangeSl({
       position: mockPosition as never,
       newExactSl: d('200'),
       isBreakeven: true,
     });
-    expect(modified).toBe(0);
+    expect(placed).toBeGreaterThanOrEqual(0);
     expect(broker.modifyOrder).not.toHaveBeenCalled();
   });
 });

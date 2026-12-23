@@ -722,25 +722,159 @@ export class ExecutionEngine {
     if (newExactSl.lte(currentSl)) return 0;
 
     const tickSize = d(position.tickSize, '0.05');
-    const exactSlRounded = Decimal.max(tickSize, roundToTick(newExactSl, tickSize));
+    const { triggerPrice, limitPrice } = computeBreakevenSlPrices(
+      newExactSl,
+      tickSize,
+      this.slOffsetPoints
+    );
 
-    // Do NOT call ModifyOrder on resting MYNT SL-LMT slices — keep existing exchange SL-LMT orders untouched
-    // as hard catastrophic protection and track breakeven / trailing SL cleanly in-engine (<1ms).
+    // 1. Persist breakeven state FIRST so reconciliation & rapid ticks never revert or duplicate this swap.
     await prisma.position.update({
       where: { id: position.id },
       data: {
-        activeSlPrice: exactSlRounded.toFixed(4),
+        activeSlPrice: limitPrice.toFixed(4),
         breakevenActivated: position.breakevenActivated || isBreakeven,
       },
     });
 
-    await executionLogger.risk(
-      'EXCHANGE_SL',
-      `Breakeven SL activated for ${position.tradingSymbol} -> Active SL=₹${exactSlRounded.toFixed(2)} (resting MYNT SL-LMT orders left untouched, zero ModifyOrder calls).`
-    );
+    // 2. Hold exit lock while replacing earlier SL orders -> zero interference from 5-sec reconciliation!
+    //    NEVER uses ModifyOrder: cancels ALL earlier resting SL-LMT orders first, confirms 0 remain,
+    //    then places fresh Breakeven SL-LMT slices for exact live PositionBook netqty.
+    let placedSlices = 0;
+    await this.withExitLock(async () => {
+      // Step A: Cancel all earlier resting SL-LMT SELL orders on Zebu MYNT for this contract
+      let cancelledCount = 0;
+      for (let check = 0; check < 3; check++) {
+        const ob = await this.broker.getOrderBook().catch(() => []);
+        const oldSls = ob.filter(
+          (o) =>
+            o.exch === position.exchange &&
+            o.tsym === position.tradingSymbol &&
+            o.trantype === 'S' &&
+            o.prctyp.toUpperCase().startsWith('SL') &&
+            isBrokerOrderPending(o.status)
+        );
+        if (oldSls.length === 0) break;
 
+        for (const old of oldSls) {
+          try {
+            const cResp = await this.broker.cancelOrder(old.norenordno);
+            if (cResp.stat === 'Ok') {
+              cancelledCount += 1;
+              await prisma.orderSlice.updateMany({
+                where: { brokerOrderId: old.norenordno },
+                data: { status: OrderStatus.CANCELLED },
+              });
+            }
+          } catch {
+            // Will re-check on next pass
+          }
+        }
+        if (check < 2) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+
+      // Step B: Verify exact live netqty from Zebu PositionBook (never place SL if already flat)
+      const pb = await this.broker.getPositionBook().catch(() => []);
+      const brokerPos = pb.find(
+        (p) => p.exch === position.exchange && p.tsym === position.tradingSymbol
+      );
+      const liveNetQty = brokerPos ? brokerPos.netqty : position.quantity;
+      if (liveNetQty <= 0) {
+        await executionLogger.risk(
+          'EXCHANGE_SL',
+          `Breakeven SL skipped for ${position.tradingSymbol}: live netqty=0 after cancelling ${cancelledCount} old SL order(s).`
+        );
+        return;
+      }
+
+      // Step C: Place fresh Breakeven SL-LMT orders (Limit = avgEntry, Trigger = avgEntry + ₹5)
+      const slices = sliceQuantityByFreezeLimit({
+        totalQuantity: liveNetQty,
+        lotSize: position.lotSize,
+        freezeQty: position.freezeQty,
+        exchange: position.exchange,
+        baseIdempotencyKey: `BESL:${position.id}:a${++this.slAttemptCounter}`,
+      });
+
+      const purpose = isBreakeven ? OrderPurpose.BREAKEVEN_SL : OrderPurpose.TRAILING_SL;
+      for (const slice of slices) {
+        const row = await prisma.orderSlice.create({
+          data: {
+            strategyId: position.strategyId,
+            accountSlot: position.accountSlot ?? 1,
+            brokerClientId: position.brokerClientId ?? this.broker.getSession?.()?.uid ?? null,
+            idempotencyKey: slice.idempotencyKey,
+            sessionId: position.sessionId,
+            positionId: position.id,
+            mode: 'LIVE',
+            exchange: position.exchange,
+            token: position.token,
+            tradingSymbol: position.tradingSymbol,
+            side: OrderSide.SELL,
+            purpose,
+            orderType: OrderType.SL_LMT,
+            productType: 'M',
+            requestedQty: slice.quantity,
+            triggerPrice: triggerPrice.toFixed(4),
+            limitPrice: limitPrice.toFixed(4),
+            status: OrderStatus.QUEUED,
+          },
+        });
+
+        try {
+          const resp = await this.broker.placeOrder({
+            exchange: position.exchange,
+            tradingSymbol: position.tradingSymbol,
+            quantity: slice.quantity,
+            price: limitPrice.toFixed(2),
+            triggerPrice: triggerPrice.toFixed(2),
+            productType: 'M',
+            side: 'S',
+            orderType: 'SL-LMT',
+            retention: 'DAY',
+            remarks: slice.idempotencyKey.slice(0, 40),
+          });
+
+          if (resp.stat === 'Ok' && resp.norenordno) {
+            placedSlices += 1;
+            await prisma.orderSlice.update({
+              where: { id: row.id },
+              data: {
+                brokerOrderId: resp.norenordno,
+                status: OrderStatus.TRIGGER_PENDING,
+              },
+            });
+          } else {
+            await prisma.orderSlice.update({
+              where: { id: row.id },
+              data: {
+                status: OrderStatus.REJECTED,
+                rejectionReason: resp.emsg ?? 'Breakeven SL-LMT rejected',
+              },
+            });
+          }
+        } catch (err) {
+          await prisma.orderSlice.update({
+            where: { id: row.id },
+            data: {
+              status: OrderStatus.FAILED,
+              rejectionReason: err instanceof Error ? err.message : String(err),
+            },
+          });
+        }
+      }
+
+      await executionLogger.risk(
+        'EXCHANGE_SL',
+        `Breakeven SL swapped for ${position.tradingSymbol}: removed ${cancelledCount} earlier SL(s) -> placed ${placedSlices} new MYNT SL-LMT slice(s) (Trigger=₹${triggerPrice.toFixed(2)}, Limit=₹${limitPrice.toFixed(2)}).`
+      );
+    });
+
+    this.onOrderUpdated?.();
     this.onPositionUpdated?.();
-    return 0;
+    return placedSlices;
   }
 
   /**
