@@ -214,6 +214,7 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
         this.openingReference = c.open;
       }
     }
+    this.completedCandles.sort((a, b) => a.bucketTime - b.bucketTime);
   }
 
   /**

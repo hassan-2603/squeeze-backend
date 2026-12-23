@@ -346,6 +346,7 @@ zebuWsClient.on('candle_update', (candle: CandleBar) => {
   });
 });
 
+let lastGapSelfHealMs = 0;
 zebuWsClient.on('candle_close', (candle: CandleBar) => {
   realtimeWsHub.broadcast({
     type: 'CANDLE_CLOSE',
@@ -361,7 +362,18 @@ zebuWsClient.on('candle_close', (candle: CandleBar) => {
       volume: candle.volume,
     },
   });
-  void strategyEngine.onCandleClose(candle);
+  void strategyEngine.onCandleClose(candle).then(() => {
+    // Auto-self-heal: if a restart or WS hiccup left a 1-min gap in the 30-bar window,
+    // immediately backfill from Zebu TPSeries (max once per 60s) so scanning resumes on the very next bar!
+    const summary = strategyEngine.getStrategy().getState().triggerSummary;
+    if (
+      summary.includes('Missing minute candle') &&
+      Date.now() - lastGapSelfHealMs >= 60_000
+    ) {
+      lastGapSelfHealMs = Date.now();
+      void backfillTodayIndexCandles();
+    }
+  });
 });
 
 zebuWsClient.on('status', (st: { connected: boolean; authenticated: boolean }) => {
