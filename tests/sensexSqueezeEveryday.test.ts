@@ -196,10 +196,10 @@ describe('SensexSqueezeEverydayStrategy — Exact Rule Verification', () => {
     );
     strat.setLifecycleState('POSITION_OPEN');
 
-    // SL = 50%, Target = +100% (2x), Break-even = undefined
+    // SL = 50%, Target = +90% (1.9x), Break-even = undefined
     const risk = strat.computeInitialSl(d('200'));
     expect(risk.initialSl.toFixed(2)).toBe('100.00');
-    expect(risk.targetPrice?.toFixed(2)).toBe('400.00');
+    expect(risk.targetPrice?.toFixed(2)).toBe('380.00');
     expect(risk.breakevenTrigger).toBeUndefined();
 
     // Break-even & Trailing SL strictly disabled even at +80% profit

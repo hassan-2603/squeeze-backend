@@ -34,7 +34,7 @@ export const STRATEGY_META: Record<ManagedStrategyId, StrategyInstrumentMeta> = 
     strategyId: 'SENSEX_SQUEEZE',
     name: 'SENSEX Squeeze Everyday',
     shortName: 'SENSEX Squeeze',
-    subtitle: '30-bar <0.15% squeeze breakout (10:00–14:00) • 50% SL • +100% Target • ISL • 15:15 Exit',
+    subtitle: '30-bar <0.15% squeeze breakout (10:00–14:00) • 50% SL • +90% Target • ISL • 15:15 Exit',
     exchange: 'BFO',
     underlyingExchange: 'BSE',
     underlyingSymbol: 'SENSEX',

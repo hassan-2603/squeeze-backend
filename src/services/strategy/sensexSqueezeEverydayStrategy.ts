@@ -47,7 +47,7 @@ function bucketToIstHm(bucketSec: number): string {
  * - Breakout: CE if completed candle closes strictly > rangeHigh; PE if strictly < rangeLow.
  * - Max 1 trade per day; entry at OPEN of next 1-minute candle (signalBucket + 60).
  * - Option SL: 50% below avg entry (entry * 0.50).
- * - Option Target: +100% profit (entry * 2.00).
+ * - Option Target: +90% profit (entry * 1.90).
  * - Break-even & Trailing SL: STRICTLY DISABLED.
  * - Index Back-Inside-Range Exit (ISL): CE close < originalRangeLow or PE close > originalRangeHigh -> exit at next minute.
  * - Final mandatory exit: 15:15:00 IST.
@@ -79,7 +79,7 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
       version: '1.0.0',
       status: 'ACTIVE',
       summary:
-        'Pure price-action SENSEX 1-minute 30-candle squeeze breakout strategy (< 0.15% range width). Maximum 1 trade per day, ATM weekly option entry at next minute open, 50% option SL, +100% option target, original-range ISL exit, no break-even/trailing stop, and mandatory 3:15 PM IST exit.',
+        'Pure price-action SENSEX 1-minute 30-candle squeeze breakout strategy (< 0.15% range width). Maximum 1 trade per day, ATM weekly option entry at next minute open, 50% option SL, +90% option target, original-range ISL exit, no break-even/trailing stop, and mandatory 3:15 PM IST exit.',
       underlying: 'SENSEX (BSE Spot Index → BFO Weekly Options, 100-pt ATM strike)',
       timeframe: '1-Minute Completed Candles (Asia/Kolkata IST)',
       timings: {
@@ -105,9 +105,9 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
             'Selects ATM CE or ATM PE by rounding the signal candle close to the nearest 100-point SENSEX strike for the nearest weekly expiry from live Zebu MYNT instrument master. If the exact required contract is unavailable, skips the day without substituting strikes or expiries.',
         },
         {
-          title: '4. Option Stop-Loss (50%) & Option Target (+100%)',
+          title: '4. Option Stop-Loss (50%) & Option Target (+90%)',
           description:
-            'Option SL = Actual Average Entry Premium × 0.50 (placed as resting exchange SL-LMT on Zebu MYNT). Option Target = Actual Average Entry Premium × 2.00 (+100% profit; exits 100% of remaining quantity with no partial booking).',
+            'Option SL = Actual Average Entry Premium × 0.50 (placed as resting exchange SL-LMT on Zebu MYNT). Option Target = Actual Average Entry Premium × 1.90 (+90% profit; exits 100% of remaining quantity with no partial booking).',
         },
         {
           title: '5. Index-Based Back-Inside-Range Exit (ISL)',
@@ -143,7 +143,7 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
         },
         {
           label: 'Option Target (TGT)',
-          value: '+100% profit (Entry × 2.00)',
+          value: '+90% profit (Entry × 1.90)',
           notes: 'Full quantity exit — no partial booking, no trailing',
         },
         {
@@ -499,13 +499,13 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
   /**
    * Exact SENSEX Squeeze Everyday risk levels:
    * - Option SL = Actual Avg Entry Premium × 0.50 (50% below entry)
-   * - Option Target = Actual Avg Entry Premium × 2.00 (+100% profit)
+   * - Option Target = Actual Avg Entry Premium × 1.90 (+90% profit)
    * - Break-Even = DISABLED (undefined)
    */
   computeInitialSl(avgEntryPrice: Decimal): PositionRiskLevels {
     const entry = d(avgEntryPrice);
     const initialSl = Decimal.max(d('0.05'), entry.mul('0.50').toDecimalPlaces(2));
-    const targetPrice = entry.mul('2.00').toDecimalPlaces(2);
+    const targetPrice = entry.mul('1.90').toDecimalPlaces(2);
     return {
       initialSl,
       targetPrice,
@@ -528,7 +528,7 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
   }
 
   /**
-   * Option Target (+100% profit = Entry × 2.00).
+   * Option Target (+90% profit = Entry × 1.90).
    * Full remaining quantity exit — no partial profit booking, no trailing.
    */
   checkOptionTargetExit(params: {
@@ -539,12 +539,12 @@ export class SensexSqueezeEverydayStrategy implements IStrategy {
     const target =
       params.targetPrice && d(params.targetPrice).gt(0)
         ? d(params.targetPrice)
-        : d(params.avgEntryPrice).mul('2.00');
+        : d(params.avgEntryPrice).mul('1.90');
 
     if (d(params.liveLtp).gte(target)) {
       return {
         reason: 'TGT',
-        label: `TARGET ACHIEVED (+100%): Option LTP ₹${d(params.liveLtp).toFixed(2)} ≥ Target ₹${target.toFixed(2)}`,
+        label: `TARGET ACHIEVED (+90%): Option LTP ₹${d(params.liveLtp).toFixed(2)} ≥ Target ₹${target.toFixed(2)}`,
         immediate: true,
       };
     }
